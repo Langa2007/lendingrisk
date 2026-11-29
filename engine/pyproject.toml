@@ -1,6 +1,7 @@
 [project]
 name = "tahadhari"
-version = "0.1.0"
+version = "0.2.0"
+description = "Tahadhari risk engine: health factors, liquidation depth, whale watchlist, metrics"
 requires-python = ">=3.11"
 dependencies = [
   "numpy",
@@ -10,10 +11,16 @@ dependencies = [
   "pyyaml",
   "redis",
   "psycopg[binary]",
+  "web3>=7",
+  "eth-abi",
+  "eth-utils",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "mypy"]
+dev = ["pytest", "hypothesis", "ruff", "mypy"]
+
+[project.scripts]
+tahadhari = "tahadhari.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -23,4 +30,13 @@ build-backend = "setuptools.build_meta"
 include = ["tahadhari*"]
 
 [tool.ruff]
-line-length = 100
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# long table-formatting lines, one-line statements in tight numeric code, and zip(strict=) are deliberate here
+ignore = ["E501", "E702", "E731", "B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
