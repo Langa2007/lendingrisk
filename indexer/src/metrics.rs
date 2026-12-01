@@ -37,6 +37,8 @@ pub static MAX_REORG_DEPTH: Counter = Counter::new();
 pub static RPC_ERRORS: Counter = Counter::new();
 pub static EMIT_ERRORS: Counter = Counter::new();
 pub static LAST_PROCESSED_UNIX: Counter = Counter::new();
+pub static ORACLE_UPDATES: Counter = Counter::new();
+pub static ORACLE_READ_ERRORS: Counter = Counter::new();
 
 pub fn render() -> String {
     let head = HEAD_BLOCK.get();
@@ -107,6 +109,18 @@ pub fn render() -> String {
         "Redis emit failures",
         "counter",
         EMIT_ERRORS.get(),
+    );
+    m(
+        "tahadhari_indexer_oracle_updates_total",
+        "Chainlink rounds recorded",
+        "counter",
+        ORACLE_UPDATES.get(),
+    );
+    m(
+        "tahadhari_indexer_oracle_read_errors_total",
+        "Feeds whose latestRoundData failed",
+        "counter",
+        ORACLE_READ_ERRORS.get(),
     );
     m(
         "tahadhari_indexer_last_processed_unix",

@@ -49,21 +49,26 @@ def compute_metrics(book: Book, policy: CloseFactorPolicy, moves=DEFAULT_MOVES, 
     return out
 
 
-def publish(settings: Settings, conn, book: Book, metrics: list[dict], redis_client=None) -> int:
-    """Write metrics to risk_snapshot and (if Redis is configured) to stream:metric. Returns rows written."""
+def publish_metrics(settings: Settings, conn, block_number: int, ts: int, metrics: list[dict], redis_client=None) -> int:
+    """Write metrics to risk_snapshot and (if Redis is configured) to stream:metric (metric.v1). Returns rows written."""
     now = int(time.time())
-    ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(book.ts or now))
-    trace = f"{settings.chain_id}-{book.block_number}-{now}"
+    ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts or now))
+    trace = f"{settings.chain_id}-{block_number}-{now}"
     ahash = settings.assumptions_hash()
-    rows = [(book.ts or now, settings.protocol, settings.chain_id, m["metric"], json.dumps(m["params"], sort_keys=True),
-             m["value"], book.block_number) for m in metrics]
+    rows = [(ts or now, settings.protocol, settings.chain_id, m["metric"], json.dumps(m["params"], sort_keys=True),
+             m["value"], block_number) for m in metrics]
     db.write_risk_snapshots(conn, rows)
     if redis_client is not None:
         pipe = redis_client.pipeline()
         for m in metrics:
             msg = {"schema_version": 1, "trace_id": trace, "protocol": settings.protocol, "chain_id": settings.chain_id,
-                   "block_number": book.block_number, "ts": ts_iso, "metric": m["metric"], "params": m["params"],
+                   "block_number": block_number, "ts": ts_iso, "metric": m["metric"], "params": m["params"],
                    "value": m["value"], "unit": m["unit"], "assumptions_hash": ahash}
             pipe.xadd(STREAM_METRIC, {"data": json.dumps(msg)}, maxlen=50_000, approximate=True)
         pipe.execute()
     return len(rows)
+
+
+def publish(settings: Settings, conn, book: Book, metrics: list[dict], redis_client=None) -> int:
+    """Publish the risk-engine metrics for a Book."""
+    return publish_metrics(settings, conn, book.block_number, book.ts, metrics, redis_client)

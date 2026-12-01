@@ -36,3 +36,16 @@ def test_assumptions_hash_changes_when_policy_changes_and_is_stable_otherwise():
     assert a.assumptions_hash() == b.assumptions_hash()
     b.close_factor = CloseFactorPolicy(default=1.0)
     assert a.assumptions_hash() != b.assumptions_hash()
+
+
+def test_oracle_metrics_cover_state_score_deviation_and_flags():
+    from tahadhari.oracle.cli import metrics_from
+    from tahadhari.oracle.monitor import FeedStatus
+    s = FeedStatus("USDC/USD", "0xf", "price", "ok", 12.0, 0.2, 1.0, 0.88, 1363.6, "lag", 0.0, -1200.0,
+                   ["oracle_lag", "masking_depeg"], 35.0, {"masking": 40.0})
+    names = {(m["metric"], tuple(sorted(m["params"].items()))) for m in metrics_from([s])}
+    assert ("oracle.health_score", (("feed", "USDC/USD"),)) in names
+    assert ("oracle.flag", (("feed", "USDC/USD"), ("flag", "masking_depeg"))) in names
+    assert ("oracle.deviation_bps", (("feed", "USDC/USD"),)) in names
+    seq = FeedStatus("SEQUENCER", "0xs", "sequencer", "down", 5.0, None, None, flags=["sequencer_down"], health=0.0)
+    assert any(m["metric"] == "oracle.sequencer_up" and m["value"] == 0.0 for m in metrics_from([seq]))

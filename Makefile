@@ -40,3 +40,4 @@ check:
 > bash scripts/phase0_check.sh
 include make/phase1.mk
 include make/phase2.mk
+include make/phase3.mk

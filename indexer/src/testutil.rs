@@ -4,15 +4,14 @@ use crate::chain::ChainSource;
 use crate::emit::Emitter;
 use crate::store::Store;
 use crate::types::*;
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, B256, I256, U256};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use std::collections::HashMap as StdHashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 type Delta = HashMap<(Address, Address), (U256, U256, bool)>;
-type PositionHistoryRow = (U256, U256, U256, bool);
-type LatestPosition = (u64, U256, U256, U256, bool);
 /// Scripted balances for a block: ((asset, account), (scaled_supply, scaled_debt, collateral)).
 pub type DeltaSpec = Vec<((Address, Address), (u64, u64, bool))>;
 
@@ -20,6 +19,7 @@ struct FakeBlock {
     header: Header,
     logs: Vec<RawLog>,
     deltas: Delta,
+    feeds: StdHashMap<Address, FeedRead>,
 }
 
 struct FakeInner {
@@ -27,6 +27,9 @@ struct FakeInner {
     canonical: Vec<B256>,
     info: ProtocolInfo,
     max_range: Option<u64>,
+    feed_infos: Vec<FeedInfo>,
+    /// feeds whose latestRoundData "reverts" (simulates a paused / deprecated feed)
+    broken_feeds: Vec<Address>,
 }
 
 #[derive(Clone)]
@@ -57,6 +60,7 @@ impl FakeChain {
                 header: genesis.clone(),
                 logs: vec![],
                 deltas: HashMap::new(),
+                feeds: StdHashMap::new(),
             },
         );
         Self {
@@ -65,6 +69,8 @@ impl FakeChain {
                 canonical: vec![genesis.hash],
                 info,
                 max_range: None,
+                feed_infos: Vec::new(),
+                broken_feeds: Vec::new(),
             })),
         }
     }
@@ -90,6 +96,17 @@ impl FakeChain {
         logs: impl FnOnce(u64) -> Vec<RawLog>,
         deltas: DeltaSpec,
     ) -> Header {
+        self.push_with_feeds(salt, logs, deltas, vec![])
+    }
+
+    /// Like `push`, and also sets Chainlink feed state as of this block (feeds not listed keep their last state).
+    pub fn push_with_feeds(
+        &self,
+        salt: u8,
+        logs: impl FnOnce(u64) -> Vec<RawLog>,
+        deltas: DeltaSpec,
+        feeds: Vec<FeedRead>,
+    ) -> Header {
         let mut g = self.inner.lock().unwrap();
         let number = g.canonical.len() as u64;
         let parent = *g.canonical.last().unwrap();
@@ -109,6 +126,7 @@ impl FakeChain {
                 header: header.clone(),
                 logs: logs(number),
                 deltas: d,
+                feeds: feeds.into_iter().map(|f| (f.feed, f)).collect(),
             },
         );
         g.canonical.push(header.hash);
@@ -122,6 +140,14 @@ impl FakeChain {
             .unwrap()
             .canonical
             .truncate(height as usize + 1);
+    }
+
+    pub fn set_feed_infos(&self, feeds: Vec<FeedInfo>) {
+        self.inner.lock().unwrap().feed_infos = feeds;
+    }
+
+    pub fn break_feed(&self, feed: Address) {
+        self.inner.lock().unwrap().broken_feeds.push(feed);
     }
 
     pub fn set_info(&self, info: ProtocolInfo) {
@@ -197,7 +223,6 @@ impl ChainSource for FakeChain {
                 account: *account,
                 scaled_supply: s,
                 scaled_debt: d,
-                stable_debt: U256::ZERO,
                 collateral_enabled: c,
             });
         }
@@ -206,6 +231,45 @@ impl ChainSource for FakeChain {
     async fn load_protocol(&self) -> Result<ProtocolInfo> {
         Ok(self.inner.lock().unwrap().info.clone())
     }
+    async fn load_feeds(
+        &self,
+        _info: &ProtocolInfo,
+        _extra: &[(Address, FeedKind)],
+    ) -> Result<Vec<FeedInfo>> {
+        Ok(self.inner.lock().unwrap().feed_infos.clone())
+    }
+    async fn read_feeds(&self, hash: B256, feeds: &[FeedInfo]) -> Result<Vec<FeedRead>> {
+        let g = self.inner.lock().unwrap();
+        let mut out = vec![];
+        for f in feeds {
+            if g.broken_feeds.contains(&f.feed) {
+                continue; // a failing feed is skipped, like the real RPC implementation does
+            }
+            let mut cur = hash;
+            while let Some(b) = g.blocks.get(&cur) {
+                if let Some(r) = b.feeds.get(&f.feed) {
+                    out.push(r.clone());
+                    break;
+                }
+                if b.header.number == 0 {
+                    break;
+                }
+                cur = b.header.parent_hash;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Convenience for tests: a feed reading.
+pub fn feed_read(feed: Address, round: u64, answer: i64, updated_at: u64) -> FeedRead {
+    FeedRead {
+        feed,
+        round_id: U256::from(round),
+        answer: I256::try_from(answer).unwrap(),
+        started_at: updated_at,
+        updated_at,
+    }
 }
 
 // ---------------------------------------------------------------- MemStore
@@ -213,13 +277,15 @@ impl ChainSource for FakeChain {
 #[derive(Default)]
 struct MemInner {
     processed: BTreeMap<u64, B256>,
-    hist: BTreeMap<(Address, Address, u64), PositionHistoryRow>,
-    pos: HashMap<(Address, Address), LatestPosition>,
+    hist: BTreeMap<(Address, Address, u64), (U256, U256, bool)>,
+    pos: HashMap<(Address, Address), (u64, U256, U256, bool)>,
     reserve_rows: BTreeMap<(Address, u64), U256>,
     liqs: BTreeSet<(u64, B256, u64)>,
-    oracle_rows: BTreeSet<(u64, Address, U256, u64)>,
     emode_hist: BTreeMap<(Address, u64), u8>,
     tokens: Vec<ReserveTokens>,
+    /// (feed, block) -> recorded round
+    oracle: BTreeMap<(Address, u64), FeedRead>,
+    feeds: Vec<FeedInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -236,11 +302,17 @@ impl MemStore {
             .get(&(asset, block))
             .copied()
     }
+    /// Recorded (block, round, answer) rows for a feed, oldest first.
+    pub fn oracle_rows(&self, feed: Address) -> Vec<(u64, u64, i64)> {
+        let g = self.inner.lock().unwrap();
+        g.oracle
+            .iter()
+            .filter(|((f, _), _)| *f == feed)
+            .map(|((_, b), r)| (*b, r.round_id.to::<u64>(), i64::try_from(r.answer).unwrap()))
+            .collect()
+    }
     pub fn liquidation_count(&self) -> usize {
         self.inner.lock().unwrap().liqs.len()
-    }
-    pub fn oracle_update_count(&self) -> usize {
-        self.inner.lock().unwrap().oracle_rows.len()
     }
     pub fn processed_blocks(&self) -> Vec<u64> {
         self.inner
@@ -277,12 +349,7 @@ impl Store for MemStore {
         for p in &w.positions {
             g.hist.insert(
                 (p.asset, p.account, n),
-                (
-                    p.scaled_supply,
-                    p.scaled_debt,
-                    p.stable_debt,
-                    p.collateral_enabled,
-                ),
+                (p.scaled_supply, p.scaled_debt, p.collateral_enabled),
             );
             let newer_exists = g
                 .pos
@@ -292,25 +359,18 @@ impl Store for MemStore {
             if !newer_exists {
                 g.pos.insert(
                     (p.asset, p.account),
-                    (
-                        n,
-                        p.scaled_supply,
-                        p.scaled_debt,
-                        p.stable_debt,
-                        p.collateral_enabled,
-                    ),
+                    (n, p.scaled_supply, p.scaled_debt, p.collateral_enabled),
                 );
             }
+        }
+        for u in &w.oracle_updates {
+            g.oracle.insert((u.feed, n), u.clone());
         }
         for r in &w.reserves {
             g.reserve_rows.insert((r.asset, n), r.liquidity_index);
         }
         for l in &w.liquidations {
             g.liqs.insert((n, l.tx_hash, l.log_index));
-        }
-        for update in &w.oracle_updates {
-            g.oracle_rows
-                .insert((n, update.feed, update.round_id, update.log_index));
         }
         for (a, c) in &w.emodes {
             g.emode_hist.insert((*a, n), *c);
@@ -334,9 +394,9 @@ impl Store for MemStore {
             .map(|(a, u, _)| (*a, *u))
             .collect();
         g.hist.retain(|(_, _, b), _| *b <= number);
+        g.oracle.retain(|(_, b), _| *b <= number);
         g.reserve_rows.retain(|(_, b), _| *b <= number);
         g.liqs.retain(|(b, _, _)| *b <= number);
-        g.oracle_rows.retain(|(b, _, _, _)| *b <= number);
         g.emode_hist.retain(|(_, b), _| *b <= number);
         g.processed.retain(|b, _| *b <= number);
         for key in touched {
@@ -347,8 +407,8 @@ impl Store for MemStore {
                 .filter(|((a, u, _), _)| (*a, *u) == key)
                 .max_by_key(|((_, _, b), _)| *b)
                 .map(|((_, _, b), v)| (*b, *v));
-            if let Some((b, (s, d, stable, c))) = latest {
-                g.pos.insert(key, (b, s, d, stable, c));
+            if let Some((b, (s, d, c))) = latest {
+                g.pos.insert(key, (b, s, d, c));
             }
         }
         Ok(())
@@ -359,6 +419,21 @@ impl Store for MemStore {
     }
     async fn load_tokens(&self) -> Result<Vec<ReserveTokens>> {
         Ok(self.inner.lock().unwrap().tokens.clone())
+    }
+    async fn save_feeds(&self, feeds: &[FeedInfo], _at: u64) -> Result<()> {
+        self.inner.lock().unwrap().feeds = feeds.to_vec();
+        Ok(())
+    }
+    async fn latest_feed_rounds(&self) -> Result<HashMap<Address, U256>> {
+        let g = self.inner.lock().unwrap();
+        let mut out: HashMap<Address, (u64, U256)> = HashMap::new();
+        for ((f, b), r) in g.oracle.iter() {
+            let e = out.entry(*f).or_insert((*b, r.round_id));
+            if *b >= e.0 {
+                *e = (*b, r.round_id);
+            }
+        }
+        Ok(out.into_iter().map(|(f, (_, r))| (f, r)).collect())
     }
     async fn prune_processed(&self, below: u64) -> Result<()> {
         self.inner
@@ -372,7 +447,7 @@ impl Store for MemStore {
         &self,
         asset: Address,
         account: Address,
-    ) -> Result<Option<(u64, U256, U256, U256, bool)>> {
+    ) -> Result<Option<(u64, U256, U256, bool)>> {
         Ok(self
             .inner
             .lock()
@@ -386,11 +461,19 @@ impl Store for MemStore {
 #[derive(Clone, Default)]
 pub struct RecordingEmitter {
     pub blocks: Arc<Mutex<Vec<u64>>>,
+    /// (block, feed, round) of every oracle update emitted
+    pub oracle: Arc<Mutex<Vec<(u64, Address, u64)>>>,
 }
 
 #[async_trait]
 impl Emitter for RecordingEmitter {
     async fn block_processed(&self, _p: &str, _c: u64, h: &Header, _n: usize) {
         self.blocks.lock().unwrap().push(h.number);
+    }
+    async fn oracle_update(&self, _c: u64, feed: &FeedInfo, u: &FeedRead, b: &Header) {
+        self.oracle
+            .lock()
+            .unwrap()
+            .push((b.number, feed.feed, u.round_id.to::<u64>()));
     }
 }

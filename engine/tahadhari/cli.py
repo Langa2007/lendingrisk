@@ -1,4 +1,4 @@
-"""tahadhari CLI:  snapshot | hf | depth | crosscheck | verify | publish | run | status"""
+"""tahadhari CLI:  snapshot | hf | depth | crosscheck | verify | publish | run | status | oracle ..."""
 from __future__ import annotations
 
 import argparse
@@ -239,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--every-blocks", type=int, default=5)
     r.add_argument("--poll", type=float, default=5.0)
     r.set_defaults(fn=cmd_run)
+    from .oracle.cli import add_parser as add_oracle
+    add_oracle(sub)
     args = p.parse_args(argv)
     return int(args.fn(args, Settings.from_env()) or 0)
 

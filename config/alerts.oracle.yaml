@@ -1,0 +1,70 @@
+# Oracle alert rules (input for the Phase 6 Go alert service; format may be refined there).
+# Metrics are published by `tahadhari oracle publish|watch` as metric.v1 on stream:metric.
+rules:
+  - id: oracle-stale
+    description: A feed has not updated for more than 1.5x its heartbeat
+    metric: oracle.state_code
+    condition: ">= 2"            # 0 ok, 1 late/grace, 2 stale, 3 dead/down
+    severity: high
+    cooldown: 15m
+  - id: oracle-dead
+    description: A feed has not updated for more than 3x its heartbeat
+    metric: oracle.state_code
+    condition: ">= 3"
+    severity: critical
+    cooldown: 15m
+  - id: oracle-lag
+    description: Oracle price is far from the market reference
+    metric: oracle.flag
+    params: {flag: oracle_lag}
+    condition: "== 1"
+    severity: high
+    cooldown: 30m
+  - id: oracle-persistent-lag
+    description: The lag above has lasted longer than persistence_s
+    metric: oracle.flag
+    params: {flag: persistent_lag}
+    condition: "== 1"
+    severity: critical
+    cooldown: 30m
+  - id: depeg-masked
+    description: The market says a pegged asset depegged, the oracle still says it is at par
+    metric: oracle.flag
+    params: {flag: masking_depeg}
+    condition: "== 1"
+    severity: critical
+    cooldown: 15m
+  - id: oracle-invalid
+    description: A feed returned a non-positive answer
+    metric: oracle.flag
+    params: {flag: invalid_answer}
+    condition: "== 1"
+    severity: critical
+    cooldown: 5m
+  - id: sequencer-down
+    description: L2 sequencer is down: prices are frozen and users cannot act
+    metric: oracle.flag
+    params: {flag: sequencer_down}
+    condition: "== 1"
+    severity: critical
+    cooldown: 5m
+  - id: sequencer-grace
+    description: Sequencer recently recovered: do not trust prices yet
+    metric: oracle.flag
+    params: {flag: sequencer_grace}
+    condition: "== 1"
+    severity: warning
+    cooldown: 30m
+  - id: oracle-health-low
+    description: Composite health score below 60
+    metric: oracle.health_score
+    condition: "< 60"
+    severity: warning
+    cooldown: 30m
+  - id: feed-unconfigured
+    description: A feed Aave uses is not in config/feeds.yaml, so staleness uses default thresholds
+    metric: oracle.flag
+    params: {flag: unconfigured}
+    condition: "== 1"
+    severity: info
+    cooldown: 24h

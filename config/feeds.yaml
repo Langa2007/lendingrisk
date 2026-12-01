@@ -1,0 +1,44 @@
+# Oracle monitor configuration (Ethereum mainnet starting point).
+#
+# !!! Heartbeat and deviation are NOT readable on-chain. The values below are my best understanding and MUST be
+# !!! checked against https://data.chain.link (each feed page lists "Heartbeat" and "Deviation threshold").
+# !!! `tahadhari oracle history --feed "ETH / USD"` cross-checks the heartbeat against what the chain actually shows.
+#
+# Feeds are matched by their on-chain description() (case/space insensitive). Run `tahadhari oracle status` once:
+# any feed Aave uses that is not listed here is shown with the flag `unconfigured`: add it below.
+persistence_s: 600            # a lag must persist this long before the `persistent_lag` flag fires
+staleness: {late_at: 1.0, stale_at: 1.5, dead_at: 3.0}   # multiples of the heartbeat
+deviation: {lag_factor: 3.0}                             # |oracle - market| > 3x the feed's own threshold = oracle_lag
+
+feeds:
+  - symbol: "ETH / USD"
+    heartbeat_s: 3600
+    deviation_bps: 50
+    refs:
+      - {name: coinbase, type: http, url: "https://api.exchange.coinbase.com/products/ETH-USD/ticker", key: price}
+  - symbol: "USDC / USD"
+    heartbeat_s: 86400
+    deviation_bps: 25
+    peg: 1.0
+    peg_warn_bps: 50
+    peg_depeg_bps: 200
+    # A stablecoin needs an on-chain market reference, not a CEX that quotes it at par. Example (VERIFY the pool address
+    # and token order on Uniswap's pool page before enabling):
+    # refs:
+    #   - {name: uniswap-usdc-usdt, type: univ3, pool: "0x<pool>", decimals0: 6, decimals1: 6, window_s: 1800}
+  - symbol: "USDT / USD"
+    heartbeat_s: 86400
+    deviation_bps: 25
+    peg: 1.0
+  - symbol: "DAI / USD"
+    heartbeat_s: 3600
+    deviation_bps: 25
+    peg: 1.0
+
+# An L2 sequencer uptime feed is recorded by adding it to the indexer: EXTRA_FEEDS=0x<feed>:sequencer
+# and listed here (its description() is matched like any feed):
+#  - {symbol: "L2 Sequencer Uptime Status Feed", kind: sequencer, grace_s: 3600}
+
+# Derived pair: stETH priced in ETH from two feeds (adjust the symbols to the descriptions you see in `oracle status`)
+ratios: []
+#  - {name: "STETH/ETH", numerator: "STETH/USD", denominator: "ETH/USD", peg: 1.0, warn_bps: 100, depeg_bps: 300}

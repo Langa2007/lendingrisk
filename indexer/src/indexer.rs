@@ -1,14 +1,15 @@
 //! The indexing engine: backfill, live tail, reorg handling. Generic over chain, store and emitter
 //! so every behaviour (restart, idempotency, reorgs) is unit-tested with a scripted fake chain.
 use crate::chain::ChainSource;
-use crate::decode::{AaveV3Adapter, ProtocolAdapter};
+use crate::decode::{decode_logs, topics0};
 use crate::emit::Emitter;
 use crate::metrics;
 use crate::store::Store;
 use crate::types::*;
 use alloy::primitives::Address;
+use alloy::primitives::U256;
 use anyhow::{anyhow, bail, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -27,6 +28,9 @@ pub struct IndexerConfig {
     pub catchup_threshold: u64,
     pub reserve_refresh_blocks: u64,
     pub retain_blocks: u64,
+    /// Extra Chainlink feeds to record besides the ones behind Aave's reserves (e.g. an L2 sequencer
+    /// uptime feed, or a stETH/ETH ratio feed).
+    pub extra_feeds: Vec<(Address, FeedKind)>,
 }
 
 impl Default for IndexerConfig {
@@ -42,6 +46,7 @@ impl Default for IndexerConfig {
             catchup_threshold: 200,
             reserve_refresh_blocks: 1_800,
             retain_blocks: 1_000,
+            extra_feeds: Vec::new(),
         }
     }
 }
@@ -56,11 +61,13 @@ pub struct Indexer<C: ChainSource, S: Store, E: Emitter> {
     pub store: S,
     pub emitter: E,
     pub cfg: IndexerConfig,
-    adapter: Box<dyn ProtocolAdapter>,
     tokens: TokenMap,
     filter: LogFilter,
     last_reserve_refresh: u64,
     last_prune: u64,
+    feeds: Vec<FeedInfo>,
+    /// latest round we have RECORDED per feed; a different round from the chain means a new update
+    last_round: HashMap<Address, U256>,
 }
 
 impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
@@ -70,11 +77,12 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
             store,
             emitter,
             cfg,
-            adapter: Box::new(AaveV3Adapter),
             tokens: TokenMap::default(),
             filter: LogFilter::default(),
             last_reserve_refresh: 0,
             last_prune: 0,
+            feeds: Vec::new(),
+            last_round: HashMap::new(),
         }
     }
 
@@ -88,16 +96,18 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
     async fn refresh_reserves(&mut self) -> Result<()> {
         let info = self.chain.load_protocol().await?;
         let head = self.chain.head().await?;
+        self.feeds = self.chain.load_feeds(&info, &self.cfg.extra_feeds).await?;
+        self.store.save_feeds(&self.feeds, head).await?;
+        if self.last_round.is_empty() {
+            self.last_round = self.store.latest_feed_rounds().await?;
+        }
         self.store.save_tokens(&info.reserves, head).await?;
         self.tokens = TokenMap::from_reserves(info.reserves);
         let mut addresses: Vec<Address> = vec![info.pool];
         addresses.extend(self.tokens.atokens());
-        addresses.extend(info.oracle_feeds);
-        addresses.sort();
-        addresses.dedup();
         self.filter = LogFilter {
             addresses,
-            topics0: self.adapter.topics0(),
+            topics0: topics0(),
         };
         self.last_reserve_refresh = head;
         Ok(())
@@ -110,7 +120,7 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
         logs: &[RawLog],
         record_block: bool,
     ) -> Result<usize> {
-        let mut decoded = self.adapter.decode(logs, &self.tokens)?;
+        let mut decoded = decode_logs(logs, &self.tokens)?;
         if decoded
             .touches
             .iter()
@@ -121,7 +131,7 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
                 "event for unknown reserve: refreshing reserve list"
             );
             self.refresh_reserves().await?;
-            decoded = self.adapter.decode(logs, &self.tokens)?;
+            decoded = decode_logs(logs, &self.tokens)?;
         }
         let keys: Vec<(Address, Address)> = decoded
             .touches
@@ -147,16 +157,38 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
         };
         let n = positions.len();
 
+        // Chainlink: live mode only (backfill would need one historical call per block per feed).
+        // A round different from the last one we recorded is an update; the first sight of a feed is its baseline.
+        let oracle_updates: Vec<FeedRead> = if record_block && !self.feeds.is_empty() {
+            self.chain
+                .read_feeds(header.hash, &self.feeds)
+                .await?
+                .into_iter()
+                .filter(|r| self.last_round.get(&r.feed) != Some(&r.round_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let write = BlockWrite {
             header: header.clone(),
             record_block,
             positions,
             reserves: decoded.reserve_updates,
             liquidations: decoded.liquidations,
-            oracle_updates: decoded.oracle_updates,
             emodes: decoded.emodes,
+            oracle_updates,
         };
         self.store.apply_block(&write).await?;
+        for u in &write.oracle_updates {
+            self.last_round.insert(u.feed, u.round_id);
+            metrics::ORACLE_UPDATES.inc();
+            if let Some(info) = self.feeds.iter().find(|f| f.feed == u.feed) {
+                self.emitter
+                    .oracle_update(self.cfg.chain_id, info, u, header)
+                    .await;
+            }
+        }
 
         metrics::POSITIONS_WRITTEN.add(n as u64);
         metrics::BLOCKS_PROCESSED.inc();
@@ -166,11 +198,6 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
             self.emitter
                 .block_processed(&self.cfg.protocol, self.cfg.chain_id, header, n)
                 .await;
-            for update in &write.oracle_updates {
-                self.emitter
-                    .oracle_update(&self.cfg.protocol, self.cfg.chain_id, header, update)
-                    .await;
-            }
         }
         Ok(n)
     }
@@ -321,6 +348,7 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
             head, ancestor, depth, "REORG detected at our tip: rolling back to common ancestor"
         );
         self.store.rollback_to(ancestor).await?;
+        self.last_round = self.store.latest_feed_rounds().await?;
         metrics::CURSOR_BLOCK.set(ancestor);
         Ok(())
     }
@@ -341,6 +369,7 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
                         ancestor, depth, "REORG detected: rolling back to common ancestor"
                     );
                     self.store.rollback_to(ancestor).await?;
+                    self.last_round = self.store.latest_feed_rounds().await?;
                     metrics::CURSOR_BLOCK.set(ancestor);
                     return Ok(Step::Reorg { ancestor });
                 }
@@ -377,13 +406,6 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
     /// Run forever until ctrl-c. Errors are logged and retried, never fatal (except a stopped store).
     pub async fn run_live(&mut self) -> Result<()> {
         info!("live tail started");
-        let mut head_notifications = match self.chain.subscribe_new_heads().await {
-            Ok(stream) => stream,
-            Err(error) => {
-                warn!(error = %error, "WebSocket subscription failed; falling back to polling");
-                None
-            }
-        };
         let mut backoff = self.cfg.poll;
         loop {
             match self.sync_once().await {
@@ -398,22 +420,9 @@ impl<C: ChainSource, S: Store, E: Emitter> Indexer<C, S, E> {
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
             }
-            if let Some(receiver) = head_notifications.as_mut() {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => { info!("ctrl-c: shutting down"); return Ok(()); }
-                    _ = tokio::time::sleep(backoff) => {}
-                    event = receiver.recv() => {
-                        if event.is_none() {
-                            head_notifications = None;
-                            warn!("WebSocket subscription closed; falling back to polling");
-                        }
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => { info!("ctrl-c: shutting down"); return Ok(()); }
-                    _ = tokio::time::sleep(backoff) => {}
-                }
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => { info!("ctrl-c: shutting down"); return Ok(()); }
+                _ = tokio::time::sleep(backoff) => {}
             }
         }
     }
@@ -460,7 +469,7 @@ mod tests {
             pool: POOL,
             data_provider: DP,
             reserves: reserves(with_usdc),
-            oracle_feeds: vec![],
+            oracle: Address::repeat_byte(0x0c),
         }
     }
     fn cfg() -> IndexerConfig {
@@ -514,11 +523,11 @@ mod tests {
         assert_eq!(idx.sync_once().await.unwrap(), 3);
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((1, u(100), u(0), u(0), true))
+            Some((1, u(100), u(0), true))
         );
         assert_eq!(
             store.position(USDC, ALICE).await.unwrap(),
-            Some((2, u(0), u(50), u(0), false))
+            Some((2, u(0), u(50), false))
         );
         assert_eq!(store.position(WETH, BOB).await.unwrap(), None);
         assert_eq!(*em.blocks.lock().unwrap(), vec![1, 2, 3]);
@@ -606,11 +615,11 @@ mod tests {
         idx2.process_block(&h2, &logs, true).await.unwrap();
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((2, u(30), u(0), u(0), true))
+            Some((2, u(30), u(0), true))
         );
         assert_eq!(
             store.position(WETH, BOB).await.unwrap(),
-            Some((3, u(5), u(0), u(0), true))
+            Some((3, u(5), u(0), true))
         );
     }
 
@@ -654,11 +663,11 @@ mod tests {
         idx.sync_once().await.unwrap();
         assert_eq!(
             store.position(WETH, BOB).await.unwrap(),
-            Some((3, u(70), u(0), u(0), true))
+            Some((3, u(70), u(0), true))
         );
         assert_eq!(
             store.position(USDC, ALICE).await.unwrap(),
-            Some((4, u(0), u(5), u(0), false))
+            Some((4, u(0), u(5), false))
         );
         assert_eq!(store.reserve_index(WETH, 3), Some(u(7)));
 
@@ -675,7 +684,7 @@ mod tests {
 
         assert_eq!(
             store.position(WETH, BOB).await.unwrap(),
-            Some((2, u(10), u(0), u(0), true)),
+            Some((2, u(10), u(0), true)),
             "BOB restored to pre-fork value"
         );
         assert_eq!(
@@ -685,7 +694,7 @@ mod tests {
         );
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((3, u(150), u(0), u(0), true)),
+            Some((3, u(150), u(0), true)),
             "new fork applied"
         );
         assert_eq!(
@@ -713,7 +722,7 @@ mod tests {
         idx.sync_once().await.unwrap();
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((6, u(10), u(0), u(0), true))
+            Some((6, u(10), u(0), true))
         );
 
         // canonical chain is now SHORTER than our cursor (head 5 < cursor 6) and block 5 differs
@@ -726,7 +735,7 @@ mod tests {
         );
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((1, u(1), u(0), u(0), true)),
+            Some((1, u(1), u(0), true)),
             "block-6 data rolled back"
         );
     }
@@ -748,6 +757,196 @@ mod tests {
             "nothing rolled back"
         );
         assert_eq!(store.position(WETH, ALICE).await.unwrap(), before);
+    }
+
+    // ------------------------------------------------------------------ Chainlink recording
+    const ETHUSD: Address = address!("000000000000000000000000000000000000fe01");
+    const USDCUSD: Address = address!("000000000000000000000000000000000000fe02");
+
+    fn feed_infos() -> Vec<FeedInfo> {
+        vec![
+            FeedInfo {
+                feed: ETHUSD,
+                asset: Some(WETH),
+                description: "ETH / USD".into(),
+                decimals: 8,
+                kind: FeedKind::Price,
+            },
+            FeedInfo {
+                feed: USDCUSD,
+                asset: Some(USDC),
+                description: "USDC / USD".into(),
+                decimals: 8,
+                kind: FeedKind::Price,
+            },
+        ]
+    }
+    fn oracle_setup() -> (
+        FakeChain,
+        MemStore,
+        RecordingEmitter,
+        Indexer<FakeChain, MemStore, RecordingEmitter>,
+    ) {
+        let (chain, store, em, idx) = setup();
+        chain.set_feed_infos(feed_infos());
+        (chain, store, em, idx)
+    }
+    const P2000: i64 = 200_000_000_000; // 2000.00000000 with 8 decimals
+
+    #[tokio::test]
+    async fn chainlink_rows_are_written_only_when_the_round_changes() {
+        let (chain, store, em, mut idx) = oracle_setup();
+        store.put_checkpoint(&chain.genesis()).await.unwrap();
+        let ts = |n: u64| 1_700_000_000 + n * 12;
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![
+                feed_read(ETHUSD, 1, P2000, ts(1)),
+                feed_read(USDCUSD, 7, 100_000_000, ts(1)),
+            ],
+        ); // 1
+        chain.push(1, |_| vec![], vec![]); // 2: nothing changed
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![feed_read(ETHUSD, 2, P2000 + 5_000_000_000, ts(3))],
+        ); // 3
+        idx.sync_once().await.unwrap();
+
+        assert_eq!(
+            store.oracle_rows(ETHUSD),
+            vec![(1, 1, P2000), (3, 2, P2000 + 5_000_000_000)]
+        );
+        assert_eq!(
+            store.oracle_rows(USDCUSD),
+            vec![(1, 7, 100_000_000)],
+            "baseline once, no repeats"
+        );
+        assert_eq!(
+            *em.oracle.lock().unwrap(),
+            vec![(1, ETHUSD, 1), (1, USDCUSD, 7), (3, ETHUSD, 2)]
+        );
+        assert_eq!(idx.sync_once().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn restart_does_not_re_record_the_baseline() {
+        let (chain, store, _em, mut idx) = oracle_setup();
+        store.put_checkpoint(&chain.genesis()).await.unwrap();
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![feed_read(ETHUSD, 1, P2000, 1_700_000_012)],
+        );
+        idx.sync_once().await.unwrap();
+        drop(idx);
+        let mut idx2 = Indexer::new(
+            chain.clone(),
+            store.clone(),
+            RecordingEmitter::default(),
+            cfg(),
+        );
+        chain.push(1, |_| vec![], vec![]);
+        idx2.sync_once().await.unwrap();
+        assert_eq!(store.oracle_rows(ETHUSD).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reorg_drops_dead_fork_rounds_and_records_a_same_numbered_round_again() {
+        let (chain, store, _em, mut idx) = oracle_setup();
+        store.put_checkpoint(&chain.genesis()).await.unwrap();
+        let ts = |n: u64| 1_700_000_000 + n * 12;
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![feed_read(ETHUSD, 1, P2000, ts(1))],
+        ); // 1
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![feed_read(ETHUSD, 2, P2000 + 10, ts(2))],
+        ); // 2 (fork A)
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![feed_read(ETHUSD, 3, P2000 + 20, ts(3))],
+        ); // 3 (fork A)
+        idx.sync_once().await.unwrap();
+        assert_eq!(store.oracle_rows(ETHUSD).len(), 3);
+
+        chain.truncate_to(1);
+        // fork B: round 2 exists again, with a DIFFERENT answer; the round id alone must not hide it
+        chain.push_with_feeds(
+            2,
+            |_| vec![],
+            vec![],
+            vec![feed_read(ETHUSD, 2, P2000 - 1_000, ts(2))],
+        ); // 2'
+        chain.push(2, |_| vec![], vec![]); // 3'
+        chain.push(2, |_| vec![], vec![]); // 4'
+        idx.sync_once().await.unwrap();
+        assert_eq!(
+            store.oracle_rows(ETHUSD),
+            vec![(1, 1, P2000), (2, 2, P2000 - 1_000)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_feed_is_skipped_and_the_others_are_still_recorded() {
+        let (chain, store, _em, mut idx) = oracle_setup();
+        store.put_checkpoint(&chain.genesis()).await.unwrap();
+        chain.push_with_feeds(
+            1,
+            |_| vec![],
+            vec![],
+            vec![
+                feed_read(ETHUSD, 1, P2000, 1_700_000_012),
+                feed_read(USDCUSD, 1, 100_000_000, 1_700_000_012),
+            ],
+        );
+        chain.break_feed(USDCUSD);
+        idx.sync_once().await.unwrap();
+        assert_eq!(store.oracle_rows(ETHUSD).len(), 1);
+        assert!(store.oracle_rows(USDCUSD).is_empty());
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_write_oracle_rows_but_the_first_live_block_records_a_baseline() {
+        let (chain, store, _em, mut idx) = oracle_setup();
+        store.put_checkpoint(&chain.genesis()).await.unwrap();
+        for n in 1..=6u64 {
+            chain.push_with_feeds(
+                1,
+                |_| vec![],
+                vec![],
+                vec![feed_read(ETHUSD, n, P2000, 1_700_000_000 + n * 12)],
+            );
+        }
+        idx.backfill(1, 5).await.unwrap();
+        assert!(store.oracle_rows(ETHUSD).is_empty());
+        idx.sync_once().await.unwrap(); // live block 6
+        assert_eq!(store.oracle_rows(ETHUSD), vec![(6, 6, P2000)]);
+    }
+
+    #[tokio::test]
+    async fn sequencer_feed_kind_round_trips_through_the_message_builder() {
+        let f = FeedInfo {
+            feed: ETHUSD,
+            asset: None,
+            description: "Sequencer".into(),
+            decimals: 0,
+            kind: FeedKind::Sequencer,
+        };
+        assert_eq!(f.kind.as_str(), "sequencer");
+        assert_eq!(FeedKind::parse(" Sequencer "), Some(FeedKind::Sequencer));
+        assert_eq!(FeedKind::parse("nope"), None);
     }
 
     #[tokio::test]
@@ -784,11 +983,11 @@ mod tests {
 
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((17, u(3), u(0), u(0), true))
+            Some((17, u(3), u(0), true))
         );
         assert_eq!(
             store.position(USDC, BOB).await.unwrap(),
-            Some((21, u(0), u(9), u(0), false))
+            Some((21, u(0), u(9), false))
         );
         // event blocks are NOT recorded as cursor positions during backfill, only chunk-end checkpoints are
         let rec = store.processed_blocks();
@@ -826,7 +1025,7 @@ mod tests {
         idx.backfill(1, 10).await.unwrap();
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((8, u(8), u(0), u(0), true))
+            Some((8, u(8), u(0), true))
         );
     }
 
@@ -851,7 +1050,7 @@ mod tests {
         idx.sync_once().await.unwrap();
         assert_eq!(
             store.position(USDC, ALICE).await.unwrap(),
-            Some((1, u(0), u(7), u(0), false))
+            Some((1, u(0), u(7), false))
         );
     }
 
@@ -873,7 +1072,7 @@ mod tests {
         idx.sync_once().await.unwrap();
         assert_eq!(
             store.position(WETH, ALICE).await.unwrap(),
-            Some((26, u(4), u(0), u(0), true))
+            Some((26, u(4), u(0), true))
         );
         assert_eq!(
             store.position(WETH, BOB).await.unwrap(),
@@ -897,12 +1096,11 @@ mod tests {
             parent_hash: B256::repeat_byte(salt.wrapping_sub(1)),
             timestamp: 1_700_000_000 + n,
         };
-        let pr = |sup: u64, debt: u64, stable_debt: u64| PositionRead {
+        let pr = |sup: u64, debt: u64| PositionRead {
             asset: WETH,
             account: ALICE,
             scaled_supply: u(sup),
             scaled_debt: u(debt),
-            stable_debt: u(stable_debt),
             collateral_enabled: true,
         };
         let w = |n: u64, p: Vec<PositionRead>| BlockWrite {
@@ -911,41 +1109,35 @@ mod tests {
             positions: p,
             reserves: vec![],
             liquidations: vec![],
-            oracle_updates: vec![OracleUpdate {
-                feed: Address::repeat_byte(0x55),
-                round_id: U256::from(n),
-                answer: n.to_string(),
-                updated_at: 1_700_000_000 + n,
-                log_index: 0,
-            }],
             emodes: vec![(BOB, n as u8)],
+            oracle_updates: vec![],
         };
 
-        s.apply_block(&w(1, vec![pr(10, 0, 0)])).await.unwrap();
-        s.apply_block(&w(2, vec![pr(20, 1, 7)])).await.unwrap();
-        s.apply_block(&w(3, vec![pr(30, 2, 9)])).await.unwrap();
-        s.apply_block(&w(3, vec![pr(30, 2, 9)])).await.unwrap(); // idempotent
+        s.apply_block(&w(1, vec![pr(10, 0)])).await.unwrap();
+        s.apply_block(&w(2, vec![pr(20, 1)])).await.unwrap();
+        s.apply_block(&w(3, vec![pr(30, 2)])).await.unwrap();
+        s.apply_block(&w(3, vec![pr(30, 2)])).await.unwrap(); // idempotent
         assert_eq!(
             s.position(WETH, ALICE).await.unwrap(),
-            Some((3, u(30), u(2), u(9), true))
+            Some((3, u(30), u(2), true))
         );
         // an older block can never overwrite newer latest-state
         s.apply_block(&BlockWrite {
             record_block: false,
-            ..w(2, vec![pr(999, 9, 10)])
+            ..w(2, vec![pr(999, 9)])
         })
         .await
         .unwrap();
         assert_eq!(
             s.position(WETH, ALICE).await.unwrap(),
-            Some((3, u(30), u(2), u(9), true))
+            Some((3, u(30), u(2), true))
         );
-        s.apply_block(&w(2, vec![pr(20, 1, 7)])).await.unwrap();
+        s.apply_block(&w(2, vec![pr(20, 1)])).await.unwrap();
 
         s.rollback_to(2).await.unwrap();
         assert_eq!(
             s.position(WETH, ALICE).await.unwrap(),
-            Some((2, u(20), u(1), u(7), true))
+            Some((2, u(20), u(1), true))
         );
         assert_eq!(s.latest_processed().await.unwrap().unwrap().0, 2);
         assert!(s.processed_hash(3).await.unwrap().is_none());
@@ -958,36 +1150,6 @@ mod tests {
     #[tokio::test]
     async fn mem_store_contract() {
         store_scenario(&MemStore::default()).await;
-    }
-
-    #[tokio::test]
-    async fn mem_store_oracle_updates_are_idempotent_and_reorg_safe() {
-        let store = MemStore::default();
-        let block = BlockWrite {
-            header: Header {
-                number: 1,
-                hash: B256::repeat_byte(1),
-                parent_hash: B256::ZERO,
-                timestamp: 1_700_000_001,
-            },
-            record_block: true,
-            positions: vec![],
-            reserves: vec![],
-            liquidations: vec![],
-            oracle_updates: vec![OracleUpdate {
-                feed: Address::repeat_byte(0x55),
-                round_id: U256::from(1u64),
-                answer: "123".into(),
-                updated_at: 1_700_000_000,
-                log_index: 3,
-            }],
-            emodes: vec![],
-        };
-        store.apply_block(&block).await.unwrap();
-        store.apply_block(&block).await.unwrap();
-        assert_eq!(store.oracle_update_count(), 1);
-        store.rollback_to(0).await.unwrap();
-        assert_eq!(store.oracle_update_count(), 0);
     }
 
     #[tokio::test]
@@ -1064,14 +1226,8 @@ mod tests {
                 tx_hash: B256::repeat_byte(n as u8),
                 log_index: 3,
             }],
-            oracle_updates: vec![OracleUpdate {
-                feed: Address::repeat_byte(0x55),
-                round_id: U256::from(n),
-                answer: n.to_string(),
-                updated_at: 1_700_000_000 + n,
-                log_index: 3,
-            }],
             emodes: vec![(ALICE, n as u8)],
+            oracle_updates: vec![],
         };
         for n in 1..=3 {
             pg.apply_block(&block(n)).await.unwrap();
@@ -1080,7 +1236,6 @@ mod tests {
         assert_eq!(count("reserve_state").await, 3);
         assert_eq!(count("liquidation").await, 3);
         assert_eq!(count("account_emode_history").await, 3);
-        assert_eq!(count("oracle_update").await, 3);
         let cat: i32 = sqlx::query_scalar("SELECT category FROM account_emode WHERE chain_id = $1")
             .bind(cid)
             .fetch_one(pg.pool())
@@ -1091,7 +1246,6 @@ mod tests {
         pg.rollback_to(1).await.unwrap();
         assert_eq!(count("reserve_state").await, 1);
         assert_eq!(count("liquidation").await, 1);
-        assert_eq!(count("oracle_update").await, 1);
         let cat: i32 = sqlx::query_scalar("SELECT category FROM account_emode WHERE chain_id = $1")
             .bind(cid)
             .fetch_one(pg.pool())
@@ -1102,8 +1256,83 @@ mod tests {
         pg.rollback_to(0).await.unwrap();
         assert_eq!(count("reserve_state").await, 0);
         assert_eq!(count("account_emode").await, 0);
-        assert_eq!(count("oracle_update").await, 0);
         pg.save_tokens(&reserves(true), 5).await.unwrap();
         assert_eq!(pg.load_tokens().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pg_store_oracle_rows_feeds_and_rollback() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL not set: skipping");
+            return;
+        };
+        let chain_id = 930_000_000
+            + std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos() as u64
+                % 59_999_999;
+        let pg = crate::store::PgStore::connect(&url, "aave_v3", chain_id)
+            .await
+            .unwrap();
+        let hdr = |n: u64| Header {
+            number: n,
+            hash: B256::repeat_byte(n as u8 + 1),
+            parent_hash: B256::repeat_byte(n as u8),
+            timestamp: 1_700_000_000 + n,
+        };
+        let block = |n: u64, round: u64, answer: i64| BlockWrite {
+            header: hdr(n),
+            record_block: true,
+            positions: vec![],
+            reserves: vec![],
+            liquidations: vec![],
+            emodes: vec![],
+            oracle_updates: vec![feed_read(ETHUSD, round, answer, 1_700_000_000 + n)],
+        };
+        for (n, r, a) in [(1, 10, -5), (2, 11, 2_000), (3, 12, 2_100)] {
+            pg.apply_block(&block(n, r, a)).await.unwrap();
+        }
+        pg.apply_block(&block(3, 12, 2_100)).await.unwrap(); // idempotent
+        assert_eq!(
+            pg.latest_feed_rounds().await.unwrap().get(&ETHUSD),
+            Some(&u(12))
+        );
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM oracle_update WHERE chain_id = $1")
+            .bind(chain_id as i64)
+            .fetch_one(pg.pool())
+            .await
+            .unwrap();
+        assert_eq!(n, 3);
+        let neg: String = sqlx::query_scalar(
+            "SELECT answer::text FROM oracle_update WHERE chain_id = $1 AND block_number = 1",
+        )
+        .bind(chain_id as i64)
+        .fetch_one(pg.pool())
+        .await
+        .unwrap();
+        assert_eq!(neg, "-5", "int256 answers keep their sign");
+
+        pg.rollback_to(1).await.unwrap();
+        assert_eq!(
+            pg.latest_feed_rounds().await.unwrap().get(&ETHUSD),
+            Some(&u(10))
+        );
+        pg.rollback_to(0).await.unwrap();
+        assert!(pg.latest_feed_rounds().await.unwrap().is_empty());
+
+        pg.save_feeds(&feed_infos(), 5).await.unwrap();
+        pg.save_feeds(&feed_infos(), 6).await.unwrap(); // upsert
+        let f: i64 = sqlx::query_scalar("SELECT count(*) FROM oracle_feed WHERE chain_id = $1")
+            .bind(chain_id as i64)
+            .fetch_one(pg.pool())
+            .await
+            .unwrap();
+        assert_eq!(f, 2);
+        sqlx::query("DELETE FROM oracle_feed WHERE chain_id = $1")
+            .bind(chain_id as i64)
+            .execute(pg.pool())
+            .await
+            .unwrap();
     }
 }

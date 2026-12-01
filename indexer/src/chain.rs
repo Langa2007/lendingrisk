@@ -22,10 +22,12 @@ pub trait ChainSource: Send + Sync {
     ) -> Result<Vec<PositionRead>>;
     /// Resolve pool, data provider and the reserve -> token map (at the latest block).
     async fn load_protocol(&self) -> Result<ProtocolInfo>;
-    /// Optional WebSocket notification stream for new heads; polling remains the fallback.
-    async fn subscribe_new_heads(
+    /// Chainlink feeds behind each reserve (via the Aave oracle) plus any extra configured feeds.
+    async fn load_feeds(
         &self,
-    ) -> Result<Option<tokio::sync::mpsc::UnboundedReceiver<()>>> {
-        Ok(None)
-    }
+        info: &ProtocolInfo,
+        extra: &[(Address, FeedKind)],
+    ) -> Result<Vec<FeedInfo>>;
+    /// `latestRoundData()` of every feed as of block `hash`. A feed whose call fails is skipped (and counted).
+    async fn read_feeds(&self, hash: B256, feeds: &[FeedInfo]) -> Result<Vec<FeedRead>>;
 }

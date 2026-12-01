@@ -108,6 +108,51 @@ def write_risk_snapshots(conn, rows: list[tuple]) -> None:
     conn.commit()
 
 
+def load_feed_snapshots(conn, protocol: str, chain_id: int) -> list:
+    """Latest recorded round of every watched feed."""
+    from .oracle.monitor import FeedSnapshot
+    rows = conn.execute(
+        "SELECT DISTINCT ON (u.feed) u.feed, f.description, f.kind, f.decimals, u.round_id::text, u.answer::text, "
+        "extract(epoch from coalesce(u.started_at, u.updated_at))::bigint, extract(epoch from u.updated_at)::bigint, f.asset "
+        "FROM oracle_update u JOIN oracle_feed f ON f.protocol=%s AND f.chain_id=u.chain_id AND f.feed=u.feed "
+        "WHERE u.chain_id=%s ORDER BY u.feed, u.block_number DESC, u.round_id DESC", (protocol, chain_id)).fetchall()
+    return [FeedSnapshot(r[0], r[1], r[2], r[3], int(r[4]), int(r[5]), int(r[6]), int(r[7]), r[8]) for r in rows]
+
+
+def load_feed_history(conn, chain_id: int, feed: str, since_ts: int) -> list[tuple[int, int]]:
+    """[(updated_at_unix, raw_answer)] oldest first, for one feed."""
+    rows = conn.execute(
+        "SELECT extract(epoch from updated_at)::bigint, answer::text FROM oracle_update "
+        "WHERE chain_id=%s AND feed=%s AND updated_at >= to_timestamp(%s) ORDER BY block_number, round_id",
+        (chain_id, feed, since_ts)).fetchall()
+    return [(int(t), int(a)) for t, a in rows]
+
+
+def deviation_history(conn, protocol: str, chain_id: int, symbol: str, since_ts: int) -> list[tuple[int, float]]:
+    """Past published deviation samples for a feed (from risk_snapshot), used to detect PERSISTENT deviation."""
+    rows = conn.execute(
+        "SELECT extract(epoch from ts)::bigint, value FROM risk_snapshot WHERE protocol=%s AND chain_id=%s "
+        "AND metric='oracle.deviation_bps' AND params->>'feed'=%s AND ts >= to_timestamp(%s) ORDER BY ts",
+        (protocol, chain_id, symbol, since_ts)).fetchall()
+    return [(int(t), float(v)) for t, v in rows]
+
+
+def replace_oracle_status(conn, protocol: str, chain_id: int, block: int, now_ts: int, rows: list) -> None:
+    import json
+    with conn.transaction():
+        conn.execute("DELETE FROM oracle_status WHERE protocol=%s AND chain_id=%s", (protocol, chain_id))
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO oracle_status (protocol, chain_id, feed, block_number, evaluated_at, symbol, state, age_seconds, "
+                "staleness_ratio, deviation_bps, health_score, details) "
+                "VALUES (%s,%s,%s,%s,to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s::jsonb)",
+                [(protocol, chain_id, r.feed, block, now_ts, r.symbol, r.state, r.age_s, r.staleness_ratio,
+                  r.deviation_bps, r.health, json.dumps({"flags": r.flags, "breakdown": r.breakdown, "price": r.price,
+                                                         "ref_price": r.ref_price, "peg_dev_bps": r.peg_dev_bps,
+                                                         "market_peg_dev_bps": r.market_peg_dev_bps}))
+                 for r in rows])
+
+
 __all__ = [
     "connect",
     "cursor_block",

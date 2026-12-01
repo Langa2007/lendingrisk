@@ -1,0 +1,21 @@
+# Feed configuration for the local fake node (scripts/mock_rpc.py): heartbeat 60 s, deviation 50 bps.
+persistence_s: 120
+feeds:
+  - symbol: "ETH / USD"
+    heartbeat_s: 60
+    deviation_bps: 50
+    refs: [{name: mock-market, type: http, url: "http://127.0.0.1:8545/ref/WETH", key: price}]
+  - symbol: "USDC / USD"
+    heartbeat_s: 60
+    deviation_bps: 50
+    peg: 1.0
+    peg_warn_bps: 50
+    peg_depeg_bps: 200
+    refs: [{name: mock-market, type: http, url: "http://127.0.0.1:8545/ref/USDC", key: price}]
+  - symbol: "WSTETH / USD"
+    heartbeat_s: 60
+    deviation_bps: 50
+    refs: [{name: mock-market, type: http, url: "http://127.0.0.1:8545/ref/WSTETH", key: price}]
+  - symbol: SEQUENCER
+    kind: sequencer
+    grace_s: 90

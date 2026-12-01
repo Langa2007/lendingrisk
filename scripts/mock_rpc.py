@@ -47,6 +47,17 @@ USER_EMODE = {CAROL: 1}
 PRICES = {WETH: 2000 * 10**8, USDC: 1 * 10**8, WSTETH: 2300 * 10**8}   # USD x 1e8, mutable via /admin/price
 SYMBOL_TO_ASSET = {r[3]: r[0] for r in RESERVES}
 RAY = 10**27
+# ---- Chainlink feeds (proxy addresses). Aave's oracle reads the LATEST feed answer, exactly like production.
+ETHFEED, USDCFEED, WSTETHFEED, SEQFEED = ("0x000000000000000000000000000000000000fe01", "0x000000000000000000000000000000000000fe02",
+                                          "0x000000000000000000000000000000000000fe03", "0x000000000000000000000000000000000000fe0f")
+FEED_OF = {WETH: ETHFEED, USDC: USDCFEED, WSTETH: WSTETHFEED}
+FEED_META = {ETHFEED: ("ETH / USD", 8), USDCFEED: ("USDC / USD", 8), WSTETHFEED: ("WSTETH / USD", 8), SEQFEED: ("SEQUENCER", 0)}
+HEARTBEAT_S, DEVIATION_BPS = 60, 50          # mock feeds: update after 60 s or when the market moves 0.5%
+FROZEN = set()                                # assets whose feed has stopped updating (admin switch)
+SEQ_STATUS = 0                                # 0 up, 1 down (takes effect on the next mined block)
+REF_OVERRIDE = {}                             # asset -> market reference price served at /ref/<SYMBOL>
+PHASE = 1 << 64                               # proxy roundId = phaseId << 64 | aggregatorRound
+MINE_SEQ = [0]
 WETH_U, USDC_U = 10**17, 150_000_000   # scale tiny scripted numbers into realistic token units
 
 
@@ -67,8 +78,9 @@ EV = {
 
 
 class Block:
-    def __init__(self, number, salt, parent_hash, logs, deltas):
+    def __init__(self, number, salt, parent_hash, logs, deltas, feeds=None):
         self.number, self.salt, self.parent_hash = number, salt, parent_hash
+        self.feeds = feeds or {}     # feed -> (round_id, answer, started_at, updated_at) as of this block
         self.hash = "0x" + hashlib.sha256(f"{number}:{salt}".encode()).hexdigest()
         self.timestamp = 1_700_000_000 + number * 12
         for i, lg in enumerate(logs):
@@ -96,8 +108,43 @@ def atoken_transfer(frm, to, v): return log(AWETH, [EV["BalanceTransfer"], addr_
 def emode_set(who, cat): return log(POOL, [EV["UserEModeSet"], addr_topic(who)], encode(["uint8"], [cat]))
 
 
+def derive_feeds(parent, timestamp):
+    """Feed state for a new block on top of `parent`: heartbeat / deviation rules, frozen feeds, sequencer status."""
+    out = dict(parent.feeds)
+    for asset, feed in FEED_OF.items():
+        rid, ans, _, upd = out[feed]
+        if asset in FROZEN:
+            continue
+        target = PRICES[asset]
+        if timestamp - upd >= HEARTBEAT_S or abs(target - ans) * 10_000 >= DEVIATION_BPS * ans:
+            out[feed] = (rid + 1, target, timestamp, timestamp)
+    rid, ans, started, upd = out[SEQFEED]
+    if SEQ_STATUS != ans:
+        out[SEQFEED] = (rid + 1, SEQ_STATUS, timestamp, timestamp)
+    return out
+
+
+def genesis_feeds(ts):
+    f = {feed: (PHASE + 1, PRICES[a], ts, ts) for a, feed in FEED_OF.items()}
+    f[SEQFEED] = (PHASE + 1, 0, ts - 100_000, ts - 100_000)
+    return f
+
+
+def mine(n=1, logs=None):
+    """Append n empty blocks to the canonical chain (each 12 s later). Feeds update by the rules above."""
+    with LOCK:
+        for _ in range(n):
+            parent = CHAIN[-1]
+            MINE_SEQ[0] += 1
+            number = parent.number + 1
+            ts = 1_700_000_000 + number * 12
+            CHAIN.append(Block(number, f"M{MINE_SEQ[0]}", parent.hash, [], {}, derive_feeds(parent, ts)))
+
+
 def build_chain_a():
-    chain = [Block(0, "g", "0x" + "00" * 32, [], {})]
+    g0 = Block(0, "g", "0x" + "00" * 32, [], {}, None)
+    g0.feeds = genesis_feeds(g0.timestamp)
+    chain = [g0]
     scripted = {  # block -> (logs, deltas)
         5:  ([supply(ALICE, 100)],                    {(WETH, ALICE): (100 * WETH_U, 0, True)}),            # 10 WETH
         9:  ([borrow(ALICE, 50)],                     {(USDC, ALICE): (0, 50 * USDC_U, False)}),            # 7,500 USDC
@@ -111,7 +158,8 @@ def build_chain_a():
     }
     for n in range(1, 41):
         logs, deltas = scripted.get(n, ([], {}))
-        chain.append(Block(n, "A", chain[-1].hash, logs, deltas))
+        chain.append(Block(n, "A", chain[-1].hash, logs, deltas,
+                           derive_feeds(chain[-1], 1_700_000_000 + n * 12)))
     return chain
 
 
@@ -128,7 +176,7 @@ def reorg():
                     36: ([supply(BOB, 7)], {(WETH, BOB): (17 * WETH_U, 0, True)})}
         for n in range(33, 39):
             logs, deltas = scripted.get(n, ([], {}))
-            base.append(Block(n, "B", base[-1].hash, logs, deltas))
+            base.append(Block(n, "B", base[-1].hash, logs, deltas, derive_feeds(base[-1], 1_700_000_000 + n * 12)))
         CHAIN = base
 
 
@@ -140,6 +188,20 @@ def resolve(blk):
         n = int(blk, 16)
         return CHAIN[n] if n < len(CHAIN) else CHAIN[-1]
     return CHAIN[-1]
+
+
+def price_at(block, asset):
+    """What Aave's oracle returns: the feed's latest answer as of that block."""
+    return block.feeds[FEED_OF[asset]][1]
+
+
+def feed_rounds(feed):
+    seen, out = set(), []
+    for b in CHAIN:
+        r = b.feeds.get(feed)
+        if r and r[0] not in seen:
+            seen.add(r[0]); out.append(r)
+    return out
 
 
 def state_at(block):
@@ -160,7 +222,7 @@ def percent_mul(v, p): return (v * p + 5000) // 10000
 def wad_div(a, b): return (a * 10**18 + b // 2) // b
 
 
-def user_account_data(user, state):
+def user_account_data(user, state, block):
     emode = USER_EMODE.get(user, 0)
     total_coll = total_debt = avg_lt = 0
     for asset, _a, _v, _s, dec in RESERVES:
@@ -170,7 +232,7 @@ def user_account_data(user, state):
         cfg = CONFIG[asset]
         in_cat = emode != 0 and cfg["emode"] == emode
         lt = EMODE_CATS[emode]["lt"] if in_cat else cfg["lt"]
-        price = PRICES[asset]
+        price = price_at(block, asset)
         unit = 10 ** dec
         if lt != 0 and coll and sup:
             base = price * ray_mul(sup, NORM_INCOME[asset]) // unit
@@ -191,7 +253,22 @@ def call(to, data, block):
         if s4 == sel("getPriceOracle()"): return encode(["address"], [ORACLE])
     if to == ORACLE and s4 == sel("getAssetPrice(address)"):
         (a,) = decode(["address"], data[4:])
-        return encode(["uint256"], [PRICES[a.lower()]])
+        return encode(["uint256"], [price_at(block, a.lower())])
+    if to == ORACLE and s4 == sel("getSourceOfAsset(address)"):
+        (a,) = decode(["address"], data[4:])
+        return encode(["address"], [FEED_OF[a.lower()]])
+    if to in FEED_META:
+        desc, dec = FEED_META[to]
+        if s4 == sel("decimals()"): return encode(["uint8"], [dec])
+        if s4 == sel("description()"): return encode(["string"], [desc])
+        if s4 == sel("latestRoundData()"):
+            rid, ans, started, upd = block.feeds[to]
+            return encode(["uint80", "int256", "uint256", "uint256", "uint80"], [rid, ans, started, upd, rid])
+        if s4 == sel("getRoundData(uint80)"):
+            (want,) = decode(["uint80"], data[4:])
+            r = next((x for x in feed_rounds(to) if x[0] == want), None)
+            if r is None: raise ValueError("No data present")
+            return encode(["uint80", "int256", "uint256", "uint256", "uint80"], [r[0], r[1], r[2], r[3], r[0]])
     if to == POOL:
         if s4 == sel("getReservesList()"): return encode(["address[]"], [[r[0] for r in RESERVES]])
         if s4 == sel("getReserveNormalizedIncome(address)"):
@@ -205,7 +282,7 @@ def call(to, data, block):
             return encode(["(uint16,uint16,uint16,address,string)"], [(c["ltv"], c["lt"], c["bonus"], "0x" + "00" * 20, c["label"])])
         if s4 == sel("getUserAccountData(address)"):
             (u,) = decode(["address"], data[4:])
-            return encode(["uint256"] * 6, list(user_account_data(u.lower(), state_at(block))))
+            return encode(["uint256"] * 6, list(user_account_data(u.lower(), state_at(block), block)))
         if s4 in (sel("getEModeCategoryCollateralBitmap(uint8)"), sel("getReserveData(address)")):
             raise ValueError("not a v3.2+ pool")      # exercise the legacy path
     if to == DATA_PROVIDER:
@@ -276,16 +353,39 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
         if self.path == "/admin/truth": return self._send(truth())
+        if self.path.startswith("/ref/"):
+            a = SYMBOL_TO_ASSET.get(self.path[5:].upper())
+            if a is None: return self._send({"error": "unknown symbol"}, 404)
+            return self._send({"price": REF_OVERRIDE.get(a, PRICES[a] / 1e8)})
+        if self.path == "/admin/state":
+            head = CHAIN[-1]
+            return self._send({"head": head.number, "ts": head.timestamp, "frozen": sorted(FROZEN), "sequencer": SEQ_STATUS,
+                               "feeds": {FEED_META[f][0]: {"round": r[0] - PHASE, "answer": r[1], "updated_at": r[3]} for f, r in head.feeds.items()}})
         self._send({"error": "not found"}, 404)
     def do_POST(self):
         u = urlparse(self.path)
         if u.path == "/admin/reorg":
             reorg(); return self._send({"ok": True, "head": CHAIN[-1].number})
-        if u.path == "/admin/price":
-            q = parse_qs(u.query)
-            asset = SYMBOL_TO_ASSET[q["asset"][0].upper()]
-            PRICES[asset] = int(float(q["usd"][0]) * 10**8)
-            return self._send({"ok": True, "prices_usd": {r[3]: PRICES[r[0]] / 1e8 for r in RESERVES}})
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path == "/admin/price":      # market price moves; one block is mined so the feed can react
+            PRICES[SYMBOL_TO_ASSET[q["asset"].upper()]] = int(float(q["usd"]) * 10**8)
+            mine(int(q.get("mine", 1)))
+            return self._send({"ok": True, "head": CHAIN[-1].number, "market_usd": {r[3]: PRICES[r[0]] / 1e8 for r in RESERVES}})
+        if u.path == "/admin/mine":
+            mine(int(q.get("n", 1))); return self._send({"ok": True, "head": CHAIN[-1].number})
+        if u.path in ("/admin/freeze", "/admin/unfreeze"):
+            a = SYMBOL_TO_ASSET[q["asset"].upper()]
+            (FROZEN.add if u.path.endswith("/freeze") else FROZEN.discard)(a)
+            return self._send({"ok": True, "frozen": sorted(r[3] for r in RESERVES if r[0] in FROZEN)})
+        if u.path == "/admin/sequencer":
+            global SEQ_STATUS
+            SEQ_STATUS = 1 if q["status"] == "down" else 0
+            mine(int(q.get("mine", 1))); return self._send({"ok": True, "head": CHAIN[-1].number, "status": q["status"]})
+        if u.path == "/admin/ref":        # market reference price (e.g. a DEX) independent of the Chainlink feed
+            REF_OVERRIDE[SYMBOL_TO_ASSET[q["asset"].upper()]] = float(q["usd"])
+            return self._send({"ok": True})
+        if u.path == "/admin/ref_clear":
+            REF_OVERRIDE.clear(); return self._send({"ok": True})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         def one(req):
             try: return {"jsonrpc": "2.0", "id": req["id"], "result": rpc(req["method"], req.get("params", []))}

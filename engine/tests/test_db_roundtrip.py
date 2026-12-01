@@ -57,3 +57,39 @@ def test_accounts_and_health_roundtrip(conn):
         conn.execute(f"DELETE FROM {t} WHERE chain_id=%s", (chain,))
     conn.commit()
     assert acct("0xz", []) is not None
+
+
+def test_oracle_snapshots_history_status_and_deviation_roundtrip(conn):
+    from tahadhari import db
+    from tahadhari.oracle.monitor import FeedStatus
+    chain = _unique_chain() + 2
+    t0 = 1_700_000_000
+    feed = "0x00000000000000000000000000000000000000fe"
+    conn.execute("INSERT INTO oracle_feed (protocol, chain_id, feed, asset, kind, description, decimals, updated_block) "
+                 "VALUES ('aave_v3', %s, %s, '0xe1', 'price', 'ETH / USD', 8, 1)", (chain, feed))
+    for block, rnd, ans in [(1, 10, 200_000_000_000), (2, 11, 201_000_000_000), (3, 12, 202_000_000_000)]:
+        conn.execute("INSERT INTO oracle_update (chain_id, feed, block_number, round_id, answer, updated_at, started_at, ts) "
+                     "VALUES (%s, %s, %s, %s, %s, to_timestamp(%s), to_timestamp(%s), to_timestamp(%s))",
+                     (chain, feed, block, rnd, ans, t0 + block * 60, t0 + block * 60, t0 + block * 60))
+    conn.commit()
+
+    snaps = db.load_feed_snapshots(conn, "aave_v3", chain)
+    assert len(snaps) == 1 and snaps[0].round_id == 12 and snaps[0].answer == 202_000_000_000
+    assert snaps[0].symbol == "ETH/USD" and snaps[0].updated_at == t0 + 180 and snaps[0].price == 2020.0
+
+    hist = db.load_feed_history(conn, chain, feed, t0 + 100)
+    assert hist == [(t0 + 120, 201_000_000_000), (t0 + 180, 202_000_000_000)]
+
+    for i in range(3):
+        db.write_risk_snapshots(conn, [(t0 + i * 60, "aave_v3", chain, "oracle.deviation_bps", '{"feed": "ETH/USD"}', 100.0 + i, 3)])
+    dev = db.deviation_history(conn, "aave_v3", chain, "ETH/USD", t0 + 30)
+    assert [v for _, v in dev] == [101.0, 102.0]
+
+    st = FeedStatus("ETH/USD", feed, "price", "ok", 12.0, 0.2, 2020.0, health=100.0)
+    db.replace_oracle_status(conn, "aave_v3", chain, 3, t0 + 192, [st])
+    db.replace_oracle_status(conn, "aave_v3", chain, 4, t0 + 204, [st])      # replaces, not appends
+    n = conn.execute("SELECT count(*), max(block_number) FROM oracle_status WHERE chain_id=%s", (chain,)).fetchone()
+    assert tuple(n) == (1, 4)
+    for t in ("oracle_feed", "oracle_update", "oracle_status", "risk_snapshot"):
+        conn.execute(f"DELETE FROM {t} WHERE chain_id=%s", (chain,))
+    conn.commit()
