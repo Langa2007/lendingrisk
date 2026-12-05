@@ -41,3 +41,4 @@ check:
 include make/phase1.mk
 include make/phase2.mk
 include make/phase3.mk
+include make/phase4.mk

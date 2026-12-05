@@ -14,7 +14,3 @@ backtest/datasets/raw/
 EOF
 Phases.md
 STRUCTURE.md
-phase1.tar.gz
-phase2.tar.gz
-phase0 setup.sh
-phase3.tar.gz

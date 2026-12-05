@@ -1,0 +1,80 @@
+# Liquidity / run-risk alert rules (input for the Phase 6 Go alert service; format may be refined there).
+# Metrics come from `tahadhari liquidity publish|watch` as metric.v1 on stream:metric.
+rules:
+  - id: util-above-kink
+    description: A reserve is above its interest-rate kink for more than an hour
+    metric: liquidity.flag
+    params: {flag: above_kink}
+    condition: "== 1"
+    for: 1h
+    severity: warning
+    cooldown: 1h
+  - id: util-high
+    description: Utilization above 95%: withdrawals are about to fail
+    metric: liquidity.utilization
+    condition: "> 0.95"
+    severity: high
+    cooldown: 30m
+  - id: runway-short
+    description: At the current trend the reserve is full in under 24 hours
+    metric: liquidity.runway_hours
+    condition: "< 24"
+    severity: high
+    cooldown: 1h
+  - id: runway-critical
+    description: Full in under 6 hours
+    metric: liquidity.runway_hours
+    condition: "< 6"
+    severity: critical
+    cooldown: 30m
+  - id: util-drift
+    description: CUSUM detected a slow persistent drift in utilization
+    metric: liquidity.flag
+    params: {flag: util_drift}
+    condition: "== 1"
+    severity: warning
+    cooldown: 2h
+  - id: whale-deposit-dependence
+    description: One depositor holds more than 30% of a reserve (exact share of the chain total)
+    metric: liquidity.top1_depositor_share
+    condition: "> 0.30"
+    severity: high
+    cooldown: 6h
+  - id: run-score-high
+    description: Composite run-risk score above 60
+    metric: liquidity.run_score
+    condition: "> 60"
+    severity: high
+    cooldown: 1h
+  - id: cap-near
+    description: Supply or borrow cap above 90% used
+    metric: liquidity.cap_usage
+    condition: "> 0.90"
+    severity: info
+    cooldown: 12h
+  - id: reserve-frozen-or-paused
+    description: A reserve was frozen or paused
+    metric: liquidity.flag
+    params: {flag: frozen}
+    condition: "== 1"
+    severity: high
+    cooldown: 1h
+  - id: rate-model-mismatch
+    description: Our reading of the rate curve no longer reproduces the protocol's rate (misread version/units or changed strategy)
+    metric: liquidity.flag
+    params: {flag: rate_model_mismatch}
+    condition: "== 1"
+    severity: high
+    cooldown: 6h
+  - id: param-change
+    description: Governance or a guardian changed a reserve parameter
+    metric: param.change
+    condition: "== 1"
+    severity: info
+    cooldown: 0s
+  - id: liquidation-spike
+    description: Liquidation volume in the last hour is far above its recent baseline
+    metric: liq.volume_zscore
+    condition: "> 4"
+    severity: high
+    cooldown: 1h

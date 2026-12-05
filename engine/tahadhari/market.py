@@ -25,6 +25,27 @@ def _call(sig: str, types: list[str], args: list) -> bytes:
     return _sel(sig) + (encode(types, args) if types else b"")
 
 
+def decode_rate_params(v1: list[bytes | None], v2_bps: bytes | None, v2_ray: bytes | None, reserve_factor_bps: int):
+    """(RateParams | None, model). v1 = [optimal, base, slope1, slope2] return data (ray). v2_bps: struct of
+    (uint16, uint32, uint32, uint32) in basis points; v2_ray: four uint256 in ray. Anything unreadable gives (None, "unknown"):
+    the golden check then reports it instead of letting wrong numbers flow downstream."""
+    from .liquidity.rates import RateParams, parse_rate_params_v1, parse_rate_params_v2
+    try:
+        if all(v1):
+            o, b, s1, s2 = (int(decode(["uint256"], x)[0]) for x in v1)
+            return parse_rate_params_v1(o, b, s1, s2, reserve_factor_bps), "v1"
+        if v2_bps:
+            o, b, s1, s2 = decode(["uint16", "uint32", "uint32", "uint32"], v2_bps)
+            return parse_rate_params_v2(o, b, s1, s2, reserve_factor_bps), "v2"
+        if v2_ray:
+            o, b, s1, s2 = (int(x) for x in decode(["uint256"] * 4, v2_ray))
+            ray = 10**27
+            return RateParams(o / ray, b / ray, s1 / ray, s2 / ray, reserve_factor_bps / 10_000), "v2"
+    except Exception:  # noqa: BLE001 (undecodable layout: report as unknown)
+        log.warning("could not decode the interest-rate strategy; rate model unknown")
+    return None, "unknown"
+
+
 class ChainReader:
     def __init__(self, w3: Web3, addresses_provider: str, emode_scan: int = 25):
         self.w3 = w3
@@ -133,6 +154,56 @@ class ChainReader:
                         "uint128,uint128,uint128)"], rd)[0]
             ids[a] = int(t[7])
         return {c: frozenset(a for a, rid in ids.items() if (bm >> rid) & 1) for c, bm in maps.items()}
+
+    # ---------------------------------------------------------------- liquidity snapshot
+    def liquidity_snapshot(self, block: int, tokens: dict[str, dict]) -> list:
+        """Totals, cash, rates, caps, strategy parameters and status flags of every reserve at `block`."""
+        from .liquidity.snapshot import ReserveLiquidity
+        _, dp, _ = self.addresses(block)
+        assets = sorted(tokens)
+        calls: list[tuple[str, bytes]] = []
+        for a in assets:
+            calls += [(dp, _call("getReserveData(address)", ["address"], [a])),
+                      (dp, _call("getReserveCaps(address)", ["address"], [a])),
+                      (dp, _call("getPaused(address)", ["address"], [a])),
+                      (dp, _call("getReserveConfigurationData(address)", ["address"], [a])),
+                      (dp, _call("getInterestRateStrategyAddress(address)", ["address"], [a])),
+                      (a, _call("balanceOf(address)", ["address"], [tokens[a]["atoken"]]))]
+        res = self.multicall(calls, block)
+        ts = int(self.w3.eth.get_block(block)["timestamp"])
+        strategies = {a: decode(["address"], res[6 * i + 4][1])[0].lower() for i, a in enumerate(assets)}
+        rf = {a: int(decode(["uint256"] * 5 + ["bool"] * 5, res[6 * i + 3][1])[4]) for i, a in enumerate(assets)}
+        params = self._rate_params(strategies, rf, block)
+        out = []
+        for i, a in enumerate(assets):
+            rd = decode(["uint256"] * 11 + ["uint40"], res[6 * i][1])
+            borrow_cap, supply_cap = decode(["uint256", "uint256"], res[6 * i + 1][1])
+            (paused,) = decode(["bool"], res[6 * i + 2][1])
+            cfg = decode(["uint256"] * 5 + ["bool"] * 5, res[6 * i + 3][1])
+            (cash,) = decode(["uint256"], res[6 * i + 5][1])
+            rp, model = params[a]
+            ray = 10**27
+            out.append(ReserveLiquidity(
+                asset=a, symbol=tokens[a]["symbol"], decimals=int(cfg[0]), block_number=block, ts=ts,
+                total_supply=int(rd[2]), total_debt=int(rd[3]) + int(rd[4]), cash=int(cash),
+                supply_cap=int(supply_cap), borrow_cap=int(borrow_cap),
+                borrow_rate_onchain=int(rd[6]) / ray, supply_rate_onchain=int(rd[5]) / ray, params=rp, rate_model=model,
+                ltv=int(cfg[1]), liq_threshold=int(cfg[2]), liq_bonus=int(cfg[3]),
+                is_active=bool(cfg[8]), is_frozen=bool(cfg[9]), is_paused=bool(paused)))
+        return out
+
+    def _rate_params(self, strategies: dict[str, str], reserve_factor_bps: dict[str, int], block: int) -> dict:
+        """Read each reserve's rate strategy. v1 (Aave v3.0/3.1 getters, ray) first; then v2 (bps) as a best effort."""
+        out: dict = {}
+        for a, strat in strategies.items():
+            v1 = self.multicall([(strat, _call("OPTIMAL_USAGE_RATIO()", [], [])), (strat, _call("getBaseVariableBorrowRate()", [], [])),
+                                 (strat, _call("getVariableRateSlope1()", [], [])), (strat, _call("getVariableRateSlope2()", [], []))],
+                                block, allow_failure=True)
+            v2 = self.multicall([(strat, _call("getInterestRateDataBps(address)", ["address"], [a])),
+                                 (strat, _call("getInterestRateData(address)", ["address"], [a]))], block, allow_failure=True)
+            out[a] = decode_rate_params([r[1] if r[0] else None for r in v1], v2[0][1] if v2[0][0] else None,
+                                        v2[1][1] if v2[1][0] else None, reserve_factor_bps[a])
+        return out
 
     # ---------------------------------------------------------------- golden check
     def user_account_data(self, users: list[str], block: int) -> dict[str, AccountData]:

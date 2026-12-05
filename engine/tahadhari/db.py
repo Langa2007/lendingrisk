@@ -153,6 +153,98 @@ def replace_oracle_status(conn, protocol: str, chain_id: int, block: int, now_ts
                  for r in rows])
 
 
+def _rl_from_row(r):
+    from .liquidity.rates import RateParams
+    from .liquidity.snapshot import ReserveLiquidity
+    params = None
+    if r[13] is not None and r[14] is not None and r[15] is not None and r[16] is not None:
+        params = RateParams(float(r[13]), float(r[14]), float(r[15]), float(r[16]), float(r[17] or 0.0))
+    return ReserveLiquidity(
+        asset=r[0], symbol=r[1], decimals=r[2], block_number=r[3], ts=int(r[4]), total_supply=int(r[5]), total_debt=int(r[6]),
+        cash=int(r[7]), supply_cap=int(r[8]), borrow_cap=int(r[9]), borrow_rate_onchain=float(r[10]),
+        supply_rate_onchain=float(r[11]), params=params, rate_model=r[12], ltv=r[18], liq_threshold=r[19], liq_bonus=r[20],
+        is_active=r[21], is_frozen=r[22], is_paused=r[23])
+
+
+_RL_COLS = ("asset, symbol, decimals, block_number, extract(epoch from ts)::bigint, total_supply::text, total_debt::text, "
+            "cash::text, supply_cap::text, borrow_cap::text, borrow_rate, supply_rate, rate_model, optimal_usage, base_rate, "
+            "slope1, slope2, reserve_factor, ltv, liq_threshold, liq_bonus, is_active, is_frozen, is_paused")
+
+
+def save_liquidity(conn, protocol: str, chain_id: int, rows: list) -> None:
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO liquidity_snapshot (protocol, chain_id, block_number, ts, asset, symbol, decimals, total_supply, "
+            "total_debt, cash, utilization, borrow_rate, supply_rate, supply_cap, borrow_cap, optimal_usage, base_rate, slope1, "
+            "slope2, reserve_factor, rate_model, ltv, liq_threshold, liq_bonus, is_active, is_frozen, is_paused) "
+            "VALUES (%s,%s,%s,to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (protocol, chain_id, asset, block_number) DO UPDATE SET total_supply=EXCLUDED.total_supply, "
+            "total_debt=EXCLUDED.total_debt, cash=EXCLUDED.cash, utilization=EXCLUDED.utilization, borrow_rate=EXCLUDED.borrow_rate, "
+            "supply_rate=EXCLUDED.supply_rate",
+            [(protocol, chain_id, r.block_number, r.ts, r.asset, r.symbol, r.decimals, r.total_supply, r.total_debt, r.cash,
+              r.util, r.borrow_rate_onchain, r.supply_rate_onchain, r.supply_cap, r.borrow_cap,
+              r.params.optimal if r.params else None, r.params.base if r.params else None,
+              r.params.slope1 if r.params else None, r.params.slope2 if r.params else None,
+              r.params.reserve_factor if r.params else None, r.rate_model, r.ltv, r.liq_threshold, r.liq_bonus,
+              r.is_active, r.is_frozen, r.is_paused) for r in rows])
+
+
+def load_liquidity(conn, protocol: str, chain_id: int, before_block: int | None = None) -> dict:
+    """The newest snapshot (or the newest strictly before `before_block`) per reserve."""
+    where, args = "protocol=%s AND chain_id=%s", [protocol, chain_id]
+    if before_block is not None:
+        where += " AND block_number < %s"
+        args.append(before_block)
+    row = conn.execute(f"SELECT max(block_number) FROM liquidity_snapshot WHERE {where}", args).fetchone()
+    if row[0] is None:
+        return {}
+    rows = conn.execute(f"SELECT {_RL_COLS} FROM liquidity_snapshot WHERE protocol=%s AND chain_id=%s AND block_number=%s",
+                        (protocol, chain_id, row[0])).fetchall()
+    return {r[0]: _rl_from_row(r) for r in rows}
+
+
+def load_liquidity_series(conn, protocol: str, chain_id: int, asset: str, since_ts: int) -> list:
+    rows = conn.execute(f"SELECT {_RL_COLS} FROM liquidity_snapshot WHERE protocol=%s AND chain_id=%s AND asset=%s "
+                        "AND ts >= to_timestamp(%s) ORDER BY block_number", (protocol, chain_id, asset, since_ts)).fetchall()
+    return [_rl_from_row(r) for r in rows]
+
+
+def save_param_changes(conn, protocol: str, chain_id: int, ts: int, changes: list) -> None:
+    if not changes:
+        return
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO param_change (protocol, chain_id, block_number, ts, asset, symbol, field, old_value, new_value) "
+            "VALUES (%s,%s,%s,to_timestamp(%s),%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            [(protocol, chain_id, c.block_number, ts, c.asset, c.symbol, c.field, c.old, c.new) for c in changes])
+
+
+def load_param_changes(conn, protocol: str, chain_id: int, since_ts: int) -> list[tuple]:
+    return conn.execute(
+        "SELECT block_number, extract(epoch from ts)::bigint, symbol, field, old_value, new_value FROM param_change "
+        "WHERE protocol=%s AND chain_id=%s AND ts >= to_timestamp(%s) ORDER BY block_number, field",
+        (protocol, chain_id, since_ts)).fetchall()
+
+
+def load_liquidations(conn, protocol: str, chain_id: int, since_ts: int) -> list[tuple[int, str, int]]:
+    """[(unix_ts, debt_asset, debt_repaid_raw_units)] for recent liquidations."""
+    rows = conn.execute("SELECT extract(epoch from ts)::bigint, debt_asset, debt_repaid::text FROM liquidation "
+                        "WHERE protocol=%s AND chain_id=%s AND ts >= to_timestamp(%s)", (protocol, chain_id, since_ts)).fetchall()
+    return [(int(t), a, int(d)) for t, a, d in rows]
+
+
+def replace_liquidity_status(conn, protocol: str, chain_id: int, block: int, now_ts: int, rows: list[dict]) -> None:
+    import json
+    with conn.transaction():
+        conn.execute("DELETE FROM liquidity_status WHERE protocol=%s AND chain_id=%s", (protocol, chain_id))
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO liquidity_status (protocol, chain_id, asset, symbol, block_number, evaluated_at, utilization, "
+                "run_score, runway_hours, details) VALUES (%s,%s,%s,%s,%s,to_timestamp(%s),%s,%s,%s,%s::jsonb)",
+                [(protocol, chain_id, r["asset"], r["symbol"], block, now_ts, r["util"], r["run_score"], r["runway_hours"],
+                  json.dumps(r["details"])) for r in rows])
+
+
 __all__ = [
     "connect",
     "cursor_block",

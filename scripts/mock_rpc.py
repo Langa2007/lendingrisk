@@ -33,13 +33,24 @@ AWETH, AUSDC, AWSTETH = ("0x00000000000000000000000000000000000000a1", "0x000000
                          "0x00000000000000000000000000000000000000a3")
 VWETH, VUSDC, VWSTETH = ("0x0000000000000000000000000000000000000071", "0x0000000000000000000000000000000000000072",
                          "0x0000000000000000000000000000000000000073")
-ALICE, BOB, CAROL = ("0x0000000000000000000000000000000000000a11", "0x0000000000000000000000000000000000000b0b",
-                     "0x0000000000000000000000000000000000000ca0")
+ALICE, BOB, CAROL, DAVE = ("0x0000000000000000000000000000000000000a11", "0x0000000000000000000000000000000000000b0b",
+                     "0x0000000000000000000000000000000000000ca0", "0x0000000000000000000000000000000000000da0")
 # (asset, aToken, variableDebtToken, symbol, decimals)
 RESERVES = [(WETH, AWETH, VWETH, "WETH", 18), (USDC, AUSDC, VUSDC, "USDC", 6), (WSTETH, AWSTETH, VWSTETH, "WSTETH", 18)]
 # reserve parameters (basis points) and indices (ray)
-CONFIG = {WETH: dict(ltv=8000, lt=8300, bonus=10500, emode=1), USDC: dict(ltv=7700, lt=7800, bonus=10450, emode=0),
-          WSTETH: dict(ltv=7800, lt=7900, bonus=10700, emode=1)}
+CONFIG = {WETH: dict(ltv=8000, lt=8300, bonus=10500, emode=1, rf=1000), USDC: dict(ltv=7700, lt=7800, bonus=10450, emode=0, rf=1000),
+          WSTETH: dict(ltv=7800, lt=7900, bonus=10700, emode=1, rf=1500)}
+# ---- liquidity model (token units): totals per reserve, interest-rate strategy, caps (whole tokens), status flags
+LIQ0 = {WETH: (5_000, 1_500), USDC: (5_000_000, 4_500_000), WSTETH: (2_000, 100)}       # (total_supply, total_debt)
+RATE = {WETH: dict(opt=0.80, base=0.0, s1=0.038, s2=0.80), USDC: dict(opt=0.90, base=0.0, s1=0.035, s2=0.60),
+        WSTETH: dict(opt=0.45, base=0.0, s1=0.045, s2=0.80)}
+CAPS = {WETH: dict(supply=60_000, borrow=40_000), USDC: dict(supply=5_500_000, borrow=4_800_000), WSTETH: dict(supply=10_000, borrow=1_000)}
+STRATEGY = {WETH: "0x0000000000000000000000000000000000000051", USDC: "0x0000000000000000000000000000000000000052",
+            WSTETH: "0x0000000000000000000000000000000000000053"}
+FROZEN_RESERVE, PAUSED_RESERVE = set(), set()
+LIQ_DRIFT = {}          # asset -> (d_supply, d_debt) per mined block (tokens)
+LIQ_SET = {}            # asset -> (supply, debt) applied once at the next mined block
+MISREAD = {}            # asset -> factor applied to what the strategy getters REPORT as slope2 (simulates a misread parameter)
 NORM_INCOME = {WETH: 102 * 10**25, USDC: 105 * 10**25, WSTETH: 101 * 10**25}
 NORM_DEBT = {WETH: 103 * 10**25, USDC: 106 * 10**25, WSTETH: 102 * 10**25}
 EMODE_CATS = {1: dict(ltv=9300, lt=9500, bonus=10100, label="ETH correlated")}
@@ -74,13 +85,15 @@ EV = {
     "ReserveDataUpdated": topic("ReserveDataUpdated(address,uint256,uint256,uint256,uint256,uint256)"),
     "BalanceTransfer": topic("BalanceTransfer(address,address,uint256,uint256)"),
     "UserEModeSet": topic("UserEModeSet(address,uint8)"),
+    "LiquidationCall": topic("LiquidationCall(address,address,address,uint256,uint256,address,bool)"),
 }
 
 
 class Block:
-    def __init__(self, number, salt, parent_hash, logs, deltas, feeds=None):
+    def __init__(self, number, salt, parent_hash, logs, deltas, feeds=None, liq=None):
         self.number, self.salt, self.parent_hash = number, salt, parent_hash
         self.feeds = feeds or {}     # feed -> (round_id, answer, started_at, updated_at) as of this block
+        self.liq = liq or {}         # asset -> (total_supply, total_debt) in tokens as of this block
         self.hash = "0x" + hashlib.sha256(f"{number}:{salt}".encode()).hexdigest()
         self.timestamp = 1_700_000_000 + number * 12
         for i, lg in enumerate(logs):
@@ -105,6 +118,9 @@ def borrow(who, amount, asset=USDC):
                encode(["address", "uint256", "uint8", "uint256"], [who, amount, 2, 1]))
 def reserve_update(n): return log(POOL, [EV["ReserveDataUpdated"], addr_topic(WETH)], encode(["uint256"] * 5, [10**25, 0, 2 * 10**25, 10**27 + n, 10**27 + 2 * n]))
 def atoken_transfer(frm, to, v): return log(AWETH, [EV["BalanceTransfer"], addr_topic(frm), addr_topic(to)], encode(["uint256", "uint256"], [v, 10**27]))
+def liquidation(user, usdc_amount):
+    return log(POOL, [EV["LiquidationCall"], addr_topic(WETH), addr_topic(USDC), addr_topic(user)],
+               encode(["uint256", "uint256", "address", "bool"], [usdc_amount * 10**6, 10**18, CAROL, False]))
 def emode_set(who, cat): return log(POOL, [EV["UserEModeSet"], addr_topic(who)], encode(["uint8"], [cat]))
 
 
@@ -124,6 +140,18 @@ def derive_feeds(parent, timestamp):
     return out
 
 
+def derive_liq(parent):
+    out = dict(parent.liq)
+    for a, (ds, dd) in LIQ_DRIFT.items():
+        s, d = out[a]
+        s += ds
+        out[a] = (s, min(d + dd, s))       # debt can never exceed supply: utilization saturates at 100%
+    for a, v in list(LIQ_SET.items()):
+        out[a] = v
+    LIQ_SET.clear()
+    return out
+
+
 def genesis_feeds(ts):
     f = {feed: (PHASE + 1, PRICES[a], ts, ts) for a, feed in FEED_OF.items()}
     f[SEQFEED] = (PHASE + 1, 0, ts - 100_000, ts - 100_000)
@@ -138,12 +166,13 @@ def mine(n=1, logs=None):
             MINE_SEQ[0] += 1
             number = parent.number + 1
             ts = 1_700_000_000 + number * 12
-            CHAIN.append(Block(number, f"M{MINE_SEQ[0]}", parent.hash, [], {}, derive_feeds(parent, ts)))
+            CHAIN.append(Block(number, f"M{MINE_SEQ[0]}", parent.hash, [], {}, derive_feeds(parent, ts), derive_liq(parent)))
 
 
 def build_chain_a():
     g0 = Block(0, "g", "0x" + "00" * 32, [], {}, None)
     g0.feeds = genesis_feeds(g0.timestamp)
+    g0.liq = dict(LIQ0)
     chain = [g0]
     scripted = {  # block -> (logs, deltas)
         5:  ([supply(ALICE, 100)],                    {(WETH, ALICE): (100 * WETH_U, 0, True)}),            # 10 WETH
@@ -151,15 +180,16 @@ def build_chain_a():
         12: ([emode_set(CAROL, 1)],                   {}),
         13: ([supply(CAROL, 100, WSTETH)],            {(WSTETH, CAROL): (100 * WETH_U, 0, True)}),          # 10 wstETH
         14: ([borrow(CAROL, 80, WETH)],               {(WETH, CAROL): (0, 80 * WETH_U, False)}),            # 8 WETH
+        16: ([supply(DAVE, 1_900_000, USDC)],         {(USDC, DAVE): (1_900_000 * 10**6, 0, True)}),        # ~2.0M USDC deposit
         20: ([supply(BOB, 10)],                       {(WETH, BOB): (10 * WETH_U, 0, True)}),               # 1 WETH
-        30: ([reserve_update(30)],                    {}),
+        30: ([reserve_update(30), liquidation(ALICE, 2_500)], {}),
         33: ([supply(BOB, 60), reserve_update(33)],   {(WETH, BOB): (70 * WETH_U, 0, True)}),
         35: ([atoken_transfer(ALICE, BOB, 40)],       {(WETH, ALICE): (60 * WETH_U, 0, True), (WETH, BOB): (110 * WETH_U, 0, True)}),
     }
     for n in range(1, 41):
         logs, deltas = scripted.get(n, ([], {}))
         chain.append(Block(n, "A", chain[-1].hash, logs, deltas,
-                           derive_feeds(chain[-1], 1_700_000_000 + n * 12)))
+                           derive_feeds(chain[-1], 1_700_000_000 + n * 12), derive_liq(chain[-1])))
     return chain
 
 
@@ -176,7 +206,7 @@ def reorg():
                     36: ([supply(BOB, 7)], {(WETH, BOB): (17 * WETH_U, 0, True)})}
         for n in range(33, 39):
             logs, deltas = scripted.get(n, ([], {}))
-            base.append(Block(n, "B", base[-1].hash, logs, deltas, derive_feeds(base[-1], 1_700_000_000 + n * 12)))
+            base.append(Block(n, "B", base[-1].hash, logs, deltas, derive_feeds(base[-1], 1_700_000_000 + n * 12), derive_liq(base[-1])))
         CHAIN = base
 
 
@@ -188,6 +218,18 @@ def resolve(blk):
         n = int(blk, 16)
         return CHAIN[n] if n < len(CHAIN) else CHAIN[-1]
     return CHAIN[-1]
+
+
+def rate_at(asset, util):
+    p = RATE[asset]
+    if util <= p["opt"]:
+        return p["base"] + p["s1"] * util / p["opt"]
+    return p["base"] + p["s1"] + p["s2"] * (util - p["opt"]) / (1 - p["opt"])
+
+
+def reserve_totals(block, asset):
+    s, d = block.liq[asset]
+    return s, d, s - d          # supply, debt, cash (tokens)
 
 
 def price_at(block, asset):
@@ -293,7 +335,24 @@ def call(to, data, block):
         if s4 == sel("getReserveConfigurationData(address)"):
             (asset,) = decode(["address"], data[4:])
             r = next(x for x in RESERVES if x[0] == asset.lower()); c = CONFIG[r[0]]
-            return encode(["uint256"] * 5 + ["bool"] * 5, [r[4], c["ltv"], c["lt"], c["bonus"], 1000, True, True, False, True, False])
+            return encode(["uint256"] * 5 + ["bool"] * 5, [r[4], c["ltv"], c["lt"], c["bonus"], c["rf"], True, True, False, True,
+                                                           r[0] in FROZEN_RESERVE])
+        if s4 == sel("getReserveData(address)"):
+            (asset,) = decode(["address"], data[4:]); a = asset.lower()
+            dec = next(x for x in RESERVES if x[0] == a)[4]
+            s, d, cash = reserve_totals(block, a)
+            u = d / s if s else 0.0
+            br = rate_at(a, u)
+            sr = br * u * (1 - CONFIG[a]["rf"] / 10_000)
+            return encode(["uint256"] * 11 + ["uint40"], [0, 0, int(s * 10**dec), 0, int(d * 10**dec), int(sr * RAY), int(br * RAY), 0, 0,
+                                                          NORM_INCOME[a], NORM_DEBT[a], block.timestamp])
+        if s4 == sel("getReserveCaps(address)"):
+            (asset,) = decode(["address"], data[4:]); c = CAPS[asset.lower()]
+            return encode(["uint256", "uint256"], [c["borrow"], c["supply"]])
+        if s4 == sel("getPaused(address)"):
+            (asset,) = decode(["address"], data[4:]); return encode(["bool"], [asset.lower() in PAUSED_RESERVE])
+        if s4 == sel("getInterestRateStrategyAddress(address)"):
+            (asset,) = decode(["address"], data[4:]); return encode(["address"], [STRATEGY[asset.lower()]])
         if s4 == sel("getReserveEModeCategory(address)"):
             (asset,) = decode(["address"], data[4:]); return encode(["uint256"], [CONFIG[asset.lower()]["emode"]])
         if s4 == sel("getUserReserveData(address,address)"):
@@ -301,10 +360,23 @@ def call(to, data, block):
             sup, debt, coll = state_at(block).get((asset.lower(), user.lower()), (0, 0, False))
             return encode(["uint256", "uint256", "uint256", "uint256", "uint256", "uint256", "uint256", "uint40", "bool"],
                           [sup, 0, debt, 0, debt, 0, 0, 0, coll])
+    for a, strat in STRATEGY.items():
+        if to == strat:
+            p = RATE[a]
+            if s4 == sel("OPTIMAL_USAGE_RATIO()"): return encode(["uint256"], [int(p["opt"] * RAY)])
+            if s4 == sel("getBaseVariableBorrowRate()"): return encode(["uint256"], [int(p["base"] * RAY)])
+            if s4 == sel("getVariableRateSlope1()"): return encode(["uint256"], [int(p["s1"] * RAY)])
+            if s4 == sel("getVariableRateSlope2()"): return encode(["uint256"], [int(p["s2"] * MISREAD.get(a, 1.0) * RAY)])
+            raise ValueError("strategy v2 getters not implemented in the mock")
     for r in RESERVES:
         if to == r[0]:
             if s4 == sel("symbol()"): return encode(["string"], [r[3]])
             if s4 == sel("decimals()"): return encode(["uint8"], [r[4]])
+            if s4 == sel("balanceOf(address)"):
+                (who,) = decode(["address"], data[4:])
+                if who.lower() == r[1]:                       # the aToken's underlying balance = cash
+                    return encode(["uint256"], [int(reserve_totals(block, r[0])[2] * 10 ** r[4])])
+                return encode(["uint256"], [0])
         if to == r[1] and s4 == sel("scaledBalanceOf(address)"):
             (user,) = decode(["address"], data[4:])
             return encode(["uint256"], [state_at(block).get((r[0], user.lower()), (0, 0, False))[0]])
@@ -360,6 +432,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/admin/state":
             head = CHAIN[-1]
             return self._send({"head": head.number, "ts": head.timestamp, "frozen": sorted(FROZEN), "sequencer": SEQ_STATUS,
+                               "liquidity": {r[3]: head.liq[r[0]] for r in RESERVES},
                                "feeds": {FEED_META[f][0]: {"round": r[0] - PHASE, "answer": r[1], "updated_at": r[3]} for f, r in head.feeds.items()}})
         self._send({"error": "not found"}, 404)
     def do_POST(self):
@@ -383,6 +456,24 @@ class H(BaseHTTPRequestHandler):
             mine(int(q.get("mine", 1))); return self._send({"ok": True, "head": CHAIN[-1].number, "status": q["status"]})
         if u.path == "/admin/ref":        # market reference price (e.g. a DEX) independent of the Chainlink feed
             REF_OVERRIDE[SYMBOL_TO_ASSET[q["asset"].upper()]] = float(q["usd"])
+            return self._send({"ok": True})
+        if u.path == "/admin/drift":      # per-block drift of a reserve's totals (tokens), applies to blocks mined from now on
+            a = SYMBOL_TO_ASSET[q["asset"].upper()]
+            LIQ_DRIFT[a] = (float(q.get("supply", 0)), float(q.get("debt", 0)))
+            return self._send({"ok": True, "drift": {r[3]: LIQ_DRIFT.get(r[0]) for r in RESERVES}})
+        if u.path == "/admin/liquidity":  # set totals at the next mined block
+            a = SYMBOL_TO_ASSET[q["asset"].upper()]
+            LIQ_SET[a] = (float(q["supply"]), float(q["debt"]))
+            return self._send({"ok": True})
+        if u.path == "/admin/param":      # governance changes something
+            a = SYMBOL_TO_ASSET[q["asset"].upper()]; f, v = q["field"], q["value"]
+            if f in ("ltv", "lt", "bonus", "rf"): CONFIG[a][f] = int(v)
+            elif f in ("supply_cap", "borrow_cap"): CAPS[a][f.split("_")[0]] = int(v)
+            elif f in ("opt", "base", "s1", "s2"): RATE[a][f] = float(v)
+            elif f == "freeze": (FROZEN_RESERVE.add if v == "1" else FROZEN_RESERVE.discard)(a)
+            elif f == "pause": (PAUSED_RESERVE.add if v == "1" else PAUSED_RESERVE.discard)(a)
+            elif f == "misread_slope2": MISREAD[a] = float(v)
+            else: return self._send({"error": f"unknown field {f}"}, 400)
             return self._send({"ok": True})
         if u.path == "/admin/ref_clear":
             REF_OVERRIDE.clear(); return self._send({"ok": True})

@@ -93,3 +93,41 @@ def test_oracle_snapshots_history_status_and_deviation_roundtrip(conn):
     for t in ("oracle_feed", "oracle_update", "oracle_status", "risk_snapshot"):
         conn.execute(f"DELETE FROM {t} WHERE chain_id=%s", (chain,))
     conn.commit()
+
+
+def test_liquidity_snapshots_param_changes_and_status_roundtrip(conn):
+    from test_liquidity_status import P, snap
+
+    from tahadhari import db
+    from tahadhari.liquidity.params import diff_params
+    chain = _unique_chain() + 3
+    a, b = snap(block=10, util=0.80), snap(block=11, util=0.85, liq_threshold=7500)
+    db.save_liquidity(conn, "aave_v3", chain, [a])
+    db.save_liquidity(conn, "aave_v3", chain, [b])
+    db.save_liquidity(conn, "aave_v3", chain, [b])                      # idempotent
+    conn.commit()
+    latest = db.load_liquidity(conn, "aave_v3", chain)
+    assert latest[b.asset].block_number == 11 and latest[b.asset].total_debt == b.total_debt
+    assert latest[b.asset].params == P and latest[b.asset].liq_threshold == 7500
+    prev = db.load_liquidity(conn, "aave_v3", chain, before_block=11)
+    assert prev[a.asset].block_number == 10
+    assert [r.block_number for r in db.load_liquidity_series(conn, "aave_v3", chain, a.asset, 0)] == [10, 11]
+
+    changes = diff_params(prev[a.asset], latest[b.asset])
+    db.save_param_changes(conn, "aave_v3", chain, b.ts, changes)
+    db.save_param_changes(conn, "aave_v3", chain, b.ts, changes)        # idempotent
+    rows = db.load_param_changes(conn, "aave_v3", chain, 0)
+    assert [(r[2], r[3], r[4], r[5]) for r in rows] == [("USDC", "liq_threshold", "7800", "7500")]
+
+    db.replace_liquidity_status(conn, "aave_v3", chain, 11, b.ts, [{"asset": a.asset, "symbol": "USDC", "util": 0.85,
+                                "run_score": 40.0, "runway_hours": None, "details": {"flags": ["above_kink"]}}])
+    n = conn.execute("SELECT count(*), max(block_number) FROM liquidity_status WHERE chain_id=%s", (chain,)).fetchone()
+    assert tuple(n) == (1, 11)
+    conn.execute("INSERT INTO liquidation (protocol, chain_id, block_number, tx_hash, log_index, account, collateral_asset, "
+                 "debt_asset, debt_repaid, collateral_seized, liquidator, ts) VALUES ('aave_v3', %s, 5, '0xt', 0, '0xa', '0xc', "
+                 "%s, 123456, 1, '0xl', to_timestamp(%s))", (chain, USDC, b.ts))
+    conn.commit()
+    assert db.load_liquidations(conn, "aave_v3", chain, b.ts - 10) == [(b.ts, USDC, 123456)]
+    for t in ("liquidity_snapshot", "param_change", "liquidity_status", "liquidation"):
+        conn.execute(f"DELETE FROM {t} WHERE chain_id=%s", (chain,))
+    conn.commit()
